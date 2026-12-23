@@ -1,5 +1,5 @@
 """
-Kalshi Culture Bot - Stable discovery + clearer ideas
+Kalshi Culture Bot - More reliable market finding
 """
 
 import os
@@ -36,7 +36,7 @@ logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=lo
 logger = logging.getLogger(__name__)
 
 
-def get_entertainment_markets(max_series=150, max_markets=80):
+def get_entertainment_markets(target_markets=40, max_series=300):
     markets = []
     try:
         resp = requests.get(
@@ -48,22 +48,23 @@ def get_entertainment_markets(max_series=150, max_markets=80):
         series_list = resp.json().get("series", [])[:max_series]
 
         for s in series_list:
+            if len(markets) >= target_markets:
+                break
             st = s.get("ticker")
             if not st:
                 continue
             try:
                 mr = requests.get(
                     f"{KALSHI_BASE}/markets",
-                    params={"series_ticker": st, "status": "open", "limit": 8},
-                    timeout=8
+                    params={"series_ticker": st, "status": "open", "limit": 5},
+                    timeout=7
                 )
                 if mr.status_code == 200:
-                    markets.extend(mr.json().get("markets", []))
+                    found = mr.json().get("markets", [])
+                    markets.extend(found)
             except Exception:
                 continue
-            if len(markets) >= max_markets:
-                break
-        return markets[:max_markets]
+        return markets[:target_markets]
     except Exception as e:
         logger.error(f"Kalshi error: {e}")
         return []
@@ -146,358 +147,4 @@ def get_moves(ticker, current_price):
     now = datetime.now(timezone.utc)
     results = {"1h": None, "4h": None}
     for label, hours in [("1h", 1), ("4h", 4)]:
-        relevant = [p for t, p in history if now - t <= timedelta(hours=hours)]
-        if relevant and relevant[0] > 0:
-            results[label] = ((current_price - relevant[0]) / relevant[0]) * 100
-    return results
-
-
-def get_volume_trend(ticker, current_volume):
-    history = volume_history.get(ticker, [])
-    if len(history) < 2:
-        return "flat"
-    old = history[0][1]
-    if old <= 0:
-        return "flat"
-    change = (current_volume - old) / old
-    if change > 0.25:
-        return "rising"
-    if change < -0.15:
-        return "falling"
-    return "flat"
-
-
-def detect_market_type(title, ticker):
-    text = f"{title} {ticker}".lower()
-    if any(x in text for x in ["rotten tomatoes", "rt score", "tomatometer"]):
-        return "RT Score"
-    if any(x in text for x in ["oscar", "academy", "best actor", "best actress", "best picture", "critics"]):
-        return "Awards"
-    if any(x in text for x in ["release", "premiere"]):
-        return "Release"
-    return "Other"
-
-
-def is_focus_match(title, ticker):
-    if not current_focus:
-        return False
-    text = f"{title} {ticker}".lower()
-    return all(word in text for word in current_focus.lower().split())
-
-
-def quick_take(price, volume, market_type, is_focus, is_new):
-    if price >= 0.70:
-        view = "Strong favorite — limited upside"
-    elif price >= 0.45:
-        view = "Moderate — needs a catalyst"
-    elif price >= 0.20:
-        view = "Possible value play"
-    else:
-        view = "Longshot — high risk / high reward"
-
-    liquidity = "Decent volume" if volume > 500 else "Low volume"
-    tags = []
-    if is_focus:
-        tags.append("Focus match")
-    if is_new:
-        tags.append("New")
-    if market_type != "Other":
-        tags.append(market_type)
-
-    tag_str = " • ".join(tags)
-    return f"{view}  |  {liquidity}" + (f"  |  {tag_str}" if tag_str else "")
-
-
-def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_trend, is_watched, is_new, is_focus, market_type):
-    score = 0
-    reasons = []
-    label = None
-    confidence = "Medium"
-
-    move_1h = moves.get("1h")
-    move_4h = moves.get("4h")
-
-    strong_th = 5.5 if (is_focus or is_watched) else 8.5
-    normal_th = 4.0 if (is_focus or is_watched) else 6.5
-
-    if move_1h is not None:
-        abs_move = abs(move_1h)
-        if abs_move >= strong_th:
-            label = "Strong Scalp"
-            score += 60
-            confidence = "High"
-            reasons.append(f"Sharp {abs_move:.1f}% in 1h")
-        elif abs_move >= normal_th:
-            label = "Scalp"
-            score += 34
-            reasons.append(f"{abs_move:.1f}% in 1h")
-
-    if move_4h is not None and abs(move_4h) >= 11:
-        score += 14
-        reasons.append(f"{move_4h:+.1f}% in 4h")
-
-    if reviews and "rt" in reviews:
-        try:
-            rt = int(reviews["rt"].replace("%", ""))
-            if rt >= 80 and price < 0.47:
-                label = "Hold"
-                score += 50
-                confidence = "High"
-                reasons.append(f"Excellent RT {rt}%")
-            elif rt >= 72 and price < 0.44:
-                if label is None:
-                    label = "Hold"
-                score += 30
-                reasons.append(f"Strong RT {rt}%")
-            elif rt <= 35 and price > 0.60:
-                label = "Fade"
-                score += 40
-                confidence = "High"
-                reasons.append(f"Weak RT {rt}%")
-        except Exception:
-            pass
-
-    if is_new:
-        score += 20
-        if label is None:
-            label = "New Market"
-            reasons.append("Just opened")
-
-    if is_focus:
-        score += 28
-    if is_watched:
-        score += 16
-    if vol_trend == "rising":
-        score += 12
-        reasons.append("Volume rising")
-    if oi > 5000:
-        score += 8
-
-    if volume < 150 and not is_focus and not is_watched:
-        return None, 0
-
-    if label is None:
-        return None, 0
-
-    lines = [f"*{title}*", f"`{ticker}`", f"Price: *{price:.0%}*"]
-
-    move_parts = []
-    if move_1h is not None:
-        move_parts.append(f"1h {move_1h:+.1f}%")
-    if move_4h is not None:
-        move_parts.append(f"4h {move_4h:+.1f}%")
-    if move_parts:
-        lines.append(" • ".join(move_parts))
-
-    if reviews and "rt" in reviews:
-        lines.append(f"RT: {reviews['rt']}")
-
-    tags = []
-    if is_focus: tags.append("Focus")
-    if is_watched: tags.append("Watchlist")
-    if is_new: tags.append("New")
-    if market_type != "Other": tags.append(market_type)
-    tags.append(confidence)
-    lines.append(" | ".join(tags))
-
-    lines.append(f"\n→ *{label}*")
-    if reasons:
-        lines.append("Reason: " + " • ".join(reasons))
-
-    return "\n".join(lines), score
-
-
-async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
-    global last_check_time, recent_alerts_cache
-    logger.info("Running check...")
-
-    markets = get_entertainment_markets()
-    candidates = []
-    now = datetime.now(timezone.utc)
-
-    total_markets = len(markets)
-    priced_markets = 0
-    focus_matches = 0
-
-    for m in markets:
-        ticker = m.get("ticker")
-        title = m.get("title") or m.get("yes_sub_title") or ticker
-        price = get_market_price(m)
-
-        volume = m.get("volume_fp") or m.get("volume_24h_fp") or m.get("volume") or 0
-        try:
-            volume = float(volume)
-        except Exception:
-            volume = 0
-
-        oi = get_open_interest(m)
-
-        if not ticker or price is None:
-            continue
-
-        priced_markets += 1
-
-        if ticker not in price_history:
-            price_history[ticker] = []
-        price_history[ticker].append((now, price))
-        price_history[ticker] = [(t, p) for t, p in price_history[ticker] if now - t < timedelta(hours=20)]
-
-        if ticker not in volume_history:
-            volume_history[ticker] = []
-        volume_history[ticker].append((now, volume))
-        volume_history[ticker] = [(t, v) for t, v in volume_history[ticker] if now - t < timedelta(hours=6)]
-
-        is_new = ticker not in seen_tickers
-        seen_tickers.add(ticker)
-
-        is_focus = is_focus_match(title, ticker)
-        if is_focus:
-            focus_matches += 1
-        is_watched = ticker in watchlist
-
-        cooldown = 40 if is_focus else 70
-        if ticker in last_alert_time and now - last_alert_time[ticker] < timedelta(minutes=cooldown):
-            continue
-
-        moves = get_moves(ticker, price)
-        vol_trend = get_volume_trend(ticker, volume)
-        market_type = detect_market_type(title, ticker)
-
-        should_review = is_focus or is_watched or is_new or (moves.get("1h") and abs(moves["1h"]) >= 4)
-        reviews = get_review_scores(title) if should_review else None
-
-        result = make_recommendation(
-            ticker, title, price, moves, reviews, volume, oi, vol_trend,
-            is_watched, is_new, is_focus, market_type
-        )
-        if result[0] is None:
-            continue
-
-        msg, score = result
-        candidates.append((score, ticker, msg))
-
-    candidates.sort(reverse=True)
-    top = candidates[:3]
-    last_check_time = now
-    recent_alerts_cache = [c[2] for c in top]
-
-    debug_msg = (
-        f"🔍 *Debug*\n"
-        f"Markets found: {total_markets}\n"
-        f"With valid price: {priced_markets}\n"
-        f"Focus matches: {focus_matches}\n"
-        f"Passed filters: {len(candidates)}"
-    )
-
-    if top and TELEGRAM_CHAT_ID:
-        header = f"🎯 *Culture Alerts*\n{now.strftime('%H:%M UTC')}\n\n"
-        body = "\n\n————————————\n\n".join(c[2] for c in top)
-        try:
-            bot = context.bot if context else None
-            if bot:
-                await bot.send_message(
-                    chat_id=TELEGRAM_CHAT_ID,
-                    text=header + body,
-                    parse_mode="Markdown",
-                    disable_web_page_preview=True
-                )
-            for _, ticker, _ in top:
-                last_alert_time[ticker] = now
-        except Exception as e:
-            logger.error(f"Send failed: {e}")
-
-    try:
-        bot = context.bot if context else None
-        if bot and TELEGRAM_CHAT_ID:
-            await bot.send_message(
-                chat_id=TELEGRAM_CHAT_ID,
-                text=debug_msg,
-                parse_mode="Markdown"
-            )
-    except Exception as e:
-        logger.error(f"Debug send failed: {e}")
-
-    if not top:
-        logger.info("No alerts passed the bar")
-
-
-async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Looking at current markets...")
-
-    markets = get_entertainment_markets(max_series=100, max_markets=70)
-    ideas_list = []
-
-    for m in markets:
-        ticker = m.get("ticker")
-        title = m.get("title") or m.get("yes_sub_title") or ticker
-        price = get_market_price(m)
-        if not ticker or price is None:
-            continue
-
-        volume = m.get("volume_fp") or m.get("volume_24h_fp") or m.get("volume") or 0
-        try:
-            volume = float(volume)
-        except Exception:
-            volume = 0
-
-        is_focus = is_focus_match(title, ticker)
-        is_new = ticker not in seen_tickers
-        market_type = detect_market_type(title, ticker)
-
-        score = 0
-        if is_focus:
-            score += 30
-        if is_new:
-            score += 15
-        if volume > 400:
-            score += 10
-        if 0.12 < price < 0.45:
-            score += 12
-        if market_type in ["Awards", "RT Score"]:
-            score += 12
-
-        take = quick_take(price, volume, market_type, is_focus, is_new)
-        ideas_list.append((score, title, ticker, price, take))
-
-    ideas_list.sort(reverse=True)
-    top = ideas_list[:6]
-
-    if not top:
-        await update.message.reply_text("No open markets found right now. Try again in a few minutes.")
-        return
-
-    lines = ["💡 *Current Ideas*\n"]
-    for i, (_, title, ticker, price, take) in enumerate(top, 1):
-        short_title = title[:58] + "..." if len(title) > 58 else title
-        lines.append(f"{i}. *{short_title}*")
-        lines.append(f"   `{ticker}`")
-        lines.append(f"   Price: *{price:.0%}*")
-        lines.append(f"   {take}\n")
-
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
-
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (
-        "🎯 *Culture Bot*\n\n"
-        "*Commands:*\n"
-        "/check – Scan now\n"
-        "/ideas – Ranked list with takes\n"
-        "/focus [topic] – Set priority\n"
-        "/watch [TICKER]\n"
-        "/unwatch [TICKER]\n"
-        "/watching\n"
-        "/summary\n"
-        "/status"
-    )
-    await update.message.reply_text(text, parse_mode="Markdown")
-
-
-async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    focus_display = current_focus.title() if current_focus else "None"
-    msg = (
-        f"✅ *Status*\n\n"
-        f"Focus: *{focus_display}*\n"
-        f"Watchlist: {len(watchlist)}\n"
-        f"Tracked: {len(price_history)}\n"
-        f"Last check: {last_check_time.strftime('%H:%M UTC') if last_check_time else
+        relevant = [p for t, p in history if now - t <= timedelta(hours=hours
