@@ -1,5 +1,5 @@
 """
-Kalshi Culture Bot - Robust discovery + logging
+Kalshi Culture Bot v2.2 - Discovery + Retest + Focus scanners
 """
 
 import os
@@ -23,12 +23,15 @@ CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_MINUTES", "15"))
 
 KALSHI_BASE = "https://external-api.kalshi.com/trade-api/v2"
 
+# State
 price_history: Dict[str, List[Tuple[datetime, float]]] = {}
 volume_history: Dict[str, List[Tuple[datetime, int]]] = {}
 last_alert_time: Dict[str, datetime] = {}
 seen_tickers: Set[str] = set()
 watchlist: Set[str] = set()
 tracked_alerts: Dict[str, dict] = {}
+market_pool: Dict[str, dict] = {}          # ticker -> market snapshot
+quality_score: Dict[str, int] = {}         # ticker -> feedback-based score
 current_focus: str = "secret wars"
 last_check_time = None
 recent_feedback = {"good": 0, "bad": 0}
@@ -38,20 +41,19 @@ logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=lo
 logger = logging.getLogger(__name__)
 
 
-def get_entertainment_markets(target_markets=40, max_series=200):
+def get_entertainment_markets(target_markets=30, max_series=200):
+    """Discovery scanner."""
     markets = []
     try:
-        logger.info("Fetching Entertainment series...")
         resp = requests.get(
             f"{KALSHI_BASE}/series",
             params={"category": "Entertainment"},
             timeout=25
         )
         resp.raise_for_status()
-        series_list = resp.json().get("series", [])
-        logger.info(f"Got {len(series_list)} series, scanning up to {max_series}")
+        series_list = resp.json().get("series", [])[:max_series]
 
-        for i, s in enumerate(series_list[:max_series]):
+        for s in series_list:
             if len(markets) >= target_markets:
                 break
             st = s.get("ticker")
@@ -61,38 +63,69 @@ def get_entertainment_markets(target_markets=40, max_series=200):
                 mr = requests.get(
                     f"{KALSHI_BASE}/markets",
                     params={"series_ticker": st, "status": "open", "limit": 5},
-                    timeout=8
+                    timeout=7
                 )
                 if mr.status_code == 200:
                     found = mr.json().get("markets", [])
                     if found:
                         markets.extend(found)
-                        logger.info(f"Series {st} added {len(found)} markets (total {len(markets)})")
-            except Exception as e:
-                logger.debug(f"Series {st} failed: {e}")
+            except Exception:
                 continue
-
-        logger.info(f"Discovery finished: {len(markets)} open markets")
+        logger.info(f"Discovery: {len(markets)} markets")
         return markets[:target_markets]
     except Exception as e:
         logger.error(f"Discovery error: {e}")
         return []
 
 
-def get_market_by_ticker(ticker):
-    try:
-        resp = requests.get(
-            f"{KALSHI_BASE}/markets",
-            params={"ticker": ticker, "limit": 1},
-            timeout=10
-        )
-        if resp.status_code == 200:
-            markets = resp.json().get("markets", [])
-            if markets:
-                return markets[0]
-        return None
-    except Exception:
-        return None
+def update_pool_from_discovery(markets):
+    """Add/refresh markets into the pool."""
+    for m in markets:
+        ticker = m.get("ticker")
+        if ticker:
+            m["_series"] = m.get("series_ticker")
+            market_pool[ticker] = m
+
+
+def retest_pool():
+    """Retest scanner: refresh a sample of the pool."""
+    if not market_pool:
+        return
+    refreshed = 0
+    for ticker in list(market_pool.keys())[:25]:
+        info = market_pool.get(ticker, {})
+        series = info.get("_series") or info.get("series_ticker")
+        if not series:
+            continue
+        try:
+            mr = requests.get(
+                f"{KALSHI_BASE}/markets",
+                params={"series_ticker": series, "status": "open", "limit": 8},
+                timeout=6
+            )
+            if mr.status_code == 200:
+                for m in mr.json().get("markets", []):
+                    if m.get("ticker") == ticker:
+                        m["_series"] = series
+                        market_pool[ticker] = m
+                        refreshed += 1
+                        break
+        except Exception:
+            continue
+    logger.info(f"Retest: refreshed {refreshed}")
+
+
+def get_focus_candidates():
+    """Focus scanner: pull high-priority markets from the pool."""
+    candidates = []
+    for ticker, m in market_pool.items():
+        title = m.get("title") or m.get("yes_sub_title") or ticker
+        is_focus = is_focus_match(title, ticker)
+        is_watched = ticker in watchlist
+        q = quality_score.get(ticker, 0)
+        if is_focus or is_watched or q >= 1:
+            candidates.append(m)
+    return candidates
 
 
 def get_market_price(market):
@@ -257,6 +290,14 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
     is_buy = False
     is_scalp = False
 
+    # Quality memory boost
+    q = quality_score.get(ticker, 0)
+    if q > 0:
+        score += q * 8
+        reasons.append("Previously good")
+    elif q < 0:
+        score += q * 5
+
     move_1h = moves.get("1h")
     move_4h = moves.get("4h")
 
@@ -309,9 +350,9 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
             reasons.append("Just opened")
 
     if is_focus:
-        score += 28
+        score += 30
     if is_watched:
-        score += 16
+        score += 18
     if vol_trend == "rising":
         score += 12
         reasons.append("Volume rising")
@@ -326,7 +367,7 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
 
     action = extract_specific_action(title, ticker, price, is_scalp=is_scalp)
 
-    if volume < 50 and not is_focus and not is_watched:
+    if volume < 40 and not is_focus and not is_watched and q <= 0:
         return None, 0, False, None
 
     if label is None and not is_buy and not is_scalp:
@@ -363,19 +404,29 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
 
 async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
     global last_check_time, recent_alerts_cache
-    logger.info("=== Starting market check ===")
+    logger.info("=== Starting check (Discovery + Retest + Focus) ===")
 
-    markets = get_entertainment_markets()
+    # 1. Discovery
+    new_markets = get_entertainment_markets()
+    update_pool_from_discovery(new_markets)
+
+    # 2. Retest
+    retest_pool()
+
+    # 3. Focus candidates get priority
+    focus_markets = get_focus_candidates()
+    all_markets = list(market_pool.values())
+    # Put focus markets first
+    combined = focus_markets + [m for m in all_markets if m not in focus_markets]
+
     candidates = []
     now = datetime.now(timezone.utc)
 
-    total_markets = len(markets)
+    total_markets = len(combined)
     priced_markets = 0
     focus_matches = 0
 
-    logger.info(f"Processing {total_markets} markets")
-
-    for m in markets:
+    for m in combined[:50]:
         ticker = m.get("ticker")
         title = m.get("title") or m.get("yes_sub_title") or ticker
         price = get_market_price(m)
@@ -396,7 +447,7 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
         if ticker not in price_history:
             price_history[ticker] = []
         price_history[ticker].append((now, price))
-        price_history[ticker] = [(t, p) for t, p in price_history[ticker] if now - t < timedelta(hours=20)]
+        price_history[ticker] = [(t, p) for t, p in price_history[ticker] if now - t < timedelta(hours=24)]
 
         if ticker not in volume_history:
             volume_history[ticker] = []
@@ -411,7 +462,7 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
             focus_matches += 1
         is_watched = ticker in watchlist
 
-        cooldown = 40 if is_focus else 70
+        cooldown = 35 if is_focus else 60
         if ticker in last_alert_time and now - last_alert_time[ticker] < timedelta(minutes=cooldown):
             continue
 
@@ -439,13 +490,12 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
 
     debug_msg = (
         f"🔍 *Debug*\n"
-        f"Markets found: {total_markets}\n"
+        f"Pool size: {len(market_pool)}\n"
+        f"Markets checked: {total_markets}\n"
         f"With valid price: {priced_markets}\n"
         f"Focus matches: {focus_matches}\n"
         f"Passed filters: {len(candidates)}"
     )
-
-    logger.info(f"Check complete: {priced_markets} priced, {len(candidates)} passed filters")
 
     if top and TELEGRAM_CHAT_ID:
         for score, ticker, msg, is_buy, title, price, is_scalp in top:
@@ -499,13 +549,13 @@ async def review(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = ["📋 *Previous Alerts Update*\n"]
 
     for ticker, info in list(tracked_alerts.items())[:8]:
-        market = get_market_by_ticker(ticker)
+        market = market_pool.get(ticker)
         current_price = get_market_price(market) if market else None
         entry = info["entry_price"]
         title = info["title"][:50] + "..." if len(info["title"]) > 50 else info["title"]
 
         if current_price is None:
-            status = "Could not refresh"
+            status = "Not in pool right now"
         else:
             change = ((current_price - entry) / entry) * 100 if entry > 0 else 0
             direction = "↑" if change > 0 else "↓"
@@ -524,7 +574,11 @@ async def review(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Looking at current markets...")
 
-    markets = get_entertainment_markets(target_markets=40, max_series=200)
+    markets = list(market_pool.values())[:40]
+    if not markets:
+        markets = get_entertainment_markets()
+        update_pool_from_discovery(markets)
+
     ideas_list = []
 
     for m in markets:
@@ -543,15 +597,16 @@ async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         is_focus = is_focus_match(title, ticker)
         is_new = ticker not in seen_tickers
         market_type = detect_market_type(title, ticker)
+        q = quality_score.get(ticker, 0)
 
-        score = 0
+        score = q * 5
         if is_focus:
             score += 30
         if is_new:
             score += 15
-        if volume > 200:
+        if volume > 100:
             score += 10
-        if 0.08 < price < 0.45:
+        if 0.06 < price < 0.50:
             score += 15
         if market_type in ["Awards", "RT Score"]:
             score += 12
@@ -563,7 +618,7 @@ async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     top = ideas_list[:6]
 
     if not top:
-        await update.message.reply_text("No open markets found right now. Try /review or /ideas again in a minute.")
+        await update.message.reply_text("No markets in pool yet. Try /check first.")
         return
 
     lines = ["💡 *Current Ideas*\n"]
@@ -589,7 +644,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/unwatch [TICKER]\n"
         "/watching\n"
         "/summary\n"
-        "/status"
+        "/status\n"
+        "/good /bad – Feedback on last alerts"
     )
     await update.message.reply_text(text, parse_mode="Markdown")
 
@@ -600,6 +656,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"✅ *Status*\n\n"
         f"Focus: *{focus_display}*\n"
         f"Watchlist: {len(watchlist)}\n"
+        f"Pool size: {len(market_pool)}\n"
         f"Tracked alerts: {len(tracked_alerts)}\n"
         f"Last check: {last_check_time.strftime('%H:%M UTC') if last_check_time else 'Never'}"
     )
@@ -607,7 +664,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def manual_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Scanning... (25-50 seconds)")
+    await update.message.reply_text("Scanning... (Discovery + Retest + Focus)")
     await check_markets_and_alert(context)
     await update.message.reply_text("Scan finished.")
 
@@ -666,12 +723,17 @@ async def watching_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def good(update: Update, context: ContextTypes.DEFAULT_TYPE):
     recent_feedback["good"] += 1
-    await update.message.reply_text("👍 Recorded.")
+    # Boost the most recent tracked alerts
+    for ticker in list(tracked_alerts.keys())[-3:]:
+        quality_score[ticker] = quality_score.get(ticker, 0) + 1
+    await update.message.reply_text("👍 Recorded. Recent alerts boosted.")
 
 
 async def bad(update: Update, context: ContextTypes.DEFAULT_TYPE):
     recent_feedback["bad"] += 1
-    await update.message.reply_text("👎 Recorded.")
+    for ticker in list(tracked_alerts.keys())[-3:]:
+        quality_score[ticker] = quality_score.get(ticker, 0) - 1
+    await update.message.reply_text("👎 Recorded. Recent alerts deprioritized.")
 
 
 def main():
@@ -695,9 +757,9 @@ def main():
     app.add_handler(CommandHandler("bad", bad))
 
     job_queue = app.job_queue
-    job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=15)
+    job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=20)
 
-    logger.info("Culture Bot started")
+    logger.info("Culture Bot v2.2 started")
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
