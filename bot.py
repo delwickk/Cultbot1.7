@@ -1,6 +1,6 @@
 """
-Kalshi Culture Bot v2.3
-Discovery + Retest + Focus + Self-test + Search
+Kalshi Culture Bot v2.4
+Clearer recommendations for subscription use
 """
 
 import os
@@ -333,16 +333,16 @@ def is_good_buy_price(price, is_focus, is_watched, market_type):
     return price <= 0.20
 
 
-def extract_specific_action(title, ticker, price, is_scalp=False):
+def extract_specific_action(title, ticker, price, is_scalp=False, is_good_entry=False):
     text = f"{title} {ticker}".lower()
 
     score_match = re.search(r'(\d{2,3})\s*%?', text)
     if score_match and any(w in text for w in ["score", "rotten", "rt", "tomatometer", "metacritic"]):
         threshold = score_match.group(1)
         if price <= 0.35:
-            return f"Bet the score reaches {threshold}%+ (Buy YES under {int(price*100)+3}%)"
+            return f"Good Entry — Bet score reaches {threshold}%+ (Buy YES under {int(price*100)+3}%)"
         else:
-            return f"Skip — score threshold {threshold}% is already priced high"
+            return f"Skip — {threshold}% threshold already priced high"
 
     if is_scalp:
         entry = int(price * 100) + 2
@@ -352,13 +352,13 @@ def extract_specific_action(title, ticker, price, is_scalp=False):
         return (
             f"Scalp — Entry: Buy YES under {entry}%\n"
             f"   Cash out: {cash_out_low}–{cash_out_high}%\n"
-            f"   Stop: cut if it drops under {stop}%"
+            f"   Stop: cut under {stop}%"
         )
 
-    if price <= 0.22:
-        return f"Buy YES under {int(price*100)+3}%"
+    if is_good_entry or price <= 0.22:
+        return f"Good Entry — Buy YES under {int(price*100)+3}%"
     elif price >= 0.60:
-        return "Skip — too expensive"
+        return "Skip — price too high"
     else:
         return "Skip for now"
 
@@ -370,11 +370,12 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
     confidence = "Medium"
     is_buy = False
     is_scalp = False
+    is_good_entry = False
 
     q = quality_score.get(ticker, 0)
     if q > 0:
         score += q * 10
-        reasons.append("Positive history")
+        reasons.append("Prior calls on this market scored well")
     elif q < 0:
         score += q * 6
 
@@ -391,16 +392,16 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
             is_scalp = True
             score += 65
             confidence = "High"
-            reasons.append(f"Sharp {abs_move:.1f}% in 1h")
+            reasons.append(f"Sharp {abs_move:.1f}% move in the last hour")
         elif abs_move >= normal_th:
             label = "Scalp"
             is_scalp = True
             score += 38
-            reasons.append(f"{abs_move:.1f}% in 1h")
+            reasons.append(f"{abs_move:.1f}% move in the last hour")
 
     if move_4h is not None and abs(move_4h) >= 12:
         score += 15
-        reasons.append(f"{move_4h:+.1f}% in 4h")
+        reasons.append(f"{move_4h:+.1f}% over 4 hours")
 
     if reviews and "rt" in reviews:
         try:
@@ -409,43 +410,45 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
                 label = "Hold"
                 score += 55
                 confidence = "High"
-                reasons.append(f"Excellent RT {rt}%")
+                reasons.append(f"Strong reviews (RT {rt}%) and price still reasonable")
             elif rt >= 75 and price < 0.42:
                 if label is None:
                     label = "Hold"
                 score += 32
-                reasons.append(f"Strong RT {rt}%")
+                reasons.append(f"Solid reviews (RT {rt}%)")
             elif rt <= 32 and price > 0.62:
                 label = "Fade"
                 score += 42
                 confidence = "High"
-                reasons.append(f"Weak RT {rt}%")
+                reasons.append(f"Weak reviews (RT {rt}%) while price is elevated")
         except Exception:
             pass
 
-    if is_new:
-        score += 18
-        if label is None:
-            label = "New Market"
-            reasons.append("Just opened")
-
-    if is_focus:
-        score += 32
-    if is_watched:
-        score += 20
-    if vol_trend == "rising":
-        score += 14
-        reasons.append("Volume rising")
-    if oi > 8000:
-        score += 10
-
     if is_good_buy_price(price, is_focus, is_watched, market_type):
+        is_good_entry = True
         is_buy = True
         score += 28
         if label is None:
-            label = "Good Buy Price"
+            label = "Good Entry"
+        reasons.append(f"Price at {price:.0%} is low relative to typical range")
 
-    action = extract_specific_action(title, ticker, price, is_scalp=is_scalp)
+    if is_focus:
+        score += 32
+        reasons.append("Matches your current focus")
+    if is_watched:
+        score += 20
+        reasons.append("On your watchlist")
+    if vol_trend == "rising":
+        score += 14
+        reasons.append("Volume is rising")
+    if oi > 8000:
+        score += 10
+        reasons.append("Decent open interest")
+
+    if is_new and not reasons:
+        reasons.append("Newly listed")
+
+    action = extract_specific_action(title, ticker, price, is_scalp=is_scalp, is_good_entry=is_good_entry)
 
     if volume < 60 and not is_focus and not is_watched and q <= 0:
         return None, 0, False, None
@@ -480,7 +483,7 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
 
     lines.append(f"\n→ *{action}*")
     if reasons:
-        lines.append("Reason: " + " • ".join(reasons))
+        lines.append("Why: " + " • ".join(reasons))
 
     return "\n".join(lines), score, is_buy, action
 
@@ -743,7 +746,7 @@ async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
-        "🎯 *Culture Bot v2.3*\n\n"
+        "🎯 *Culture Bot v2.4*\n\n"
         "*Commands:*\n"
         "/check – Scan now\n"
         "/ideas – Ranked list with clear actions\n"
@@ -870,7 +873,7 @@ def main():
     job_queue = app.job_queue
     job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=20)
 
-    logger.info("Culture Bot v2.3 started")
+    logger.info("Culture Bot v2.4 started")
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
