@@ -1,5 +1,5 @@
 """
-Kalshi Culture Bot - Review previous + scalp stop-loss
+Kalshi Culture Bot - Robust discovery + logging
 """
 
 import os
@@ -28,7 +28,7 @@ volume_history: Dict[str, List[Tuple[datetime, int]]] = {}
 last_alert_time: Dict[str, datetime] = {}
 seen_tickers: Set[str] = set()
 watchlist: Set[str] = set()
-tracked_alerts: Dict[str, dict] = {}  # ticker -> {title, entry_price, is_scalp, alert_time}
+tracked_alerts: Dict[str, dict] = {}
 current_focus: str = "secret wars"
 last_check_time = None
 recent_feedback = {"good": 0, "bad": 0}
@@ -38,18 +38,20 @@ logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=lo
 logger = logging.getLogger(__name__)
 
 
-def get_entertainment_markets(target_markets=40, max_series=300):
+def get_entertainment_markets(target_markets=40, max_series=200):
     markets = []
     try:
+        logger.info("Fetching Entertainment series...")
         resp = requests.get(
             f"{KALSHI_BASE}/series",
             params={"category": "Entertainment"},
-            timeout=20
+            timeout=25
         )
         resp.raise_for_status()
-        series_list = resp.json().get("series", [])[:max_series]
+        series_list = resp.json().get("series", [])
+        logger.info(f"Got {len(series_list)} series, scanning up to {max_series}")
 
-        for s in series_list:
+        for i, s in enumerate(series_list[:max_series]):
             if len(markets) >= target_markets:
                 break
             st = s.get("ticker")
@@ -59,23 +61,26 @@ def get_entertainment_markets(target_markets=40, max_series=300):
                 mr = requests.get(
                     f"{KALSHI_BASE}/markets",
                     params={"series_ticker": st, "status": "open", "limit": 5},
-                    timeout=7
+                    timeout=8
                 )
                 if mr.status_code == 200:
                     found = mr.json().get("markets", [])
-                    markets.extend(found)
-            except Exception:
+                    if found:
+                        markets.extend(found)
+                        logger.info(f"Series {st} added {len(found)} markets (total {len(markets)})")
+            except Exception as e:
+                logger.debug(f"Series {st} failed: {e}")
                 continue
+
+        logger.info(f"Discovery finished: {len(markets)} open markets")
         return markets[:target_markets]
     except Exception as e:
-        logger.error(f"Kalshi error: {e}")
+        logger.error(f"Discovery error: {e}")
         return []
 
 
 def get_market_by_ticker(ticker):
     try:
-        # Try to find the series first from the ticker pattern if possible
-        # Fallback: scan recent series
         resp = requests.get(
             f"{KALSHI_BASE}/markets",
             params={"ticker": ticker, "limit": 1},
@@ -321,7 +326,7 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
 
     action = extract_specific_action(title, ticker, price, is_scalp=is_scalp)
 
-    if volume < 100 and not is_focus and not is_watched:
+    if volume < 50 and not is_focus and not is_watched:
         return None, 0, False, None
 
     if label is None and not is_buy and not is_scalp:
@@ -358,7 +363,7 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
 
 async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
     global last_check_time, recent_alerts_cache
-    logger.info("Running check...")
+    logger.info("=== Starting market check ===")
 
     markets = get_entertainment_markets()
     candidates = []
@@ -367,6 +372,8 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
     total_markets = len(markets)
     priced_markets = 0
     focus_matches = 0
+
+    logger.info(f"Processing {total_markets} markets")
 
     for m in markets:
         ticker = m.get("ticker")
@@ -438,9 +445,10 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
         f"Passed filters: {len(candidates)}"
     )
 
+    logger.info(f"Check complete: {priced_markets} priced, {len(candidates)} passed filters")
+
     if top and TELEGRAM_CHAT_ID:
         for score, ticker, msg, is_buy, title, price, is_scalp in top:
-            # Track for later review
             tracked_alerts[ticker] = {
                 "title": title,
                 "entry_price": price,
@@ -489,7 +497,6 @@ async def review(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Reviewing {len(tracked_alerts)} previous markets...")
 
     lines = ["📋 *Previous Alerts Update*\n"]
-    now = datetime.now(timezone.utc)
 
     for ticker, info in list(tracked_alerts.items())[:8]:
         market = get_market_by_ticker(ticker)
@@ -504,7 +511,6 @@ async def review(update: Update, context: ContextTypes.DEFAULT_TYPE):
             direction = "↑" if change > 0 else "↓"
             status = f"{direction} {change:+.1f}% from entry ({entry:.0%} → {current_price:.0%})"
 
-            # Stop-loss warning for scalps
             if info["is_scalp"] and change < -8:
                 status += "\n   ⚠️ Stop zone — consider cutting"
 
@@ -518,7 +524,7 @@ async def review(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Looking at current markets...")
 
-    markets = get_entertainment_markets(target_markets=50, max_series=250)
+    markets = get_entertainment_markets(target_markets=40, max_series=200)
     ideas_list = []
 
     for m in markets:
@@ -543,9 +549,9 @@ async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
             score += 30
         if is_new:
             score += 15
-        if volume > 300:
+        if volume > 200:
             score += 10
-        if 0.10 < price < 0.40:
+        if 0.08 < price < 0.45:
             score += 15
         if market_type in ["Awards", "RT Score"]:
             score += 12
@@ -557,7 +563,7 @@ async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     top = ideas_list[:6]
 
     if not top:
-        await update.message.reply_text("No open markets found right now. Try /review for previous ones or /ideas again later.")
+        await update.message.reply_text("No open markets found right now. Try /review or /ideas again in a minute.")
         return
 
     lines = ["💡 *Current Ideas*\n"]
