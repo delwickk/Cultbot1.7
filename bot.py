@@ -24,7 +24,6 @@ CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_MINUTES", "15"))
 
 KALSHI_BASE = "https://external-api.kalshi.com/trade-api/v2"
 
-# State
 price_history: Dict[str, List[Tuple[datetime, float]]] = {}
 volume_history: Dict[str, List[Tuple[datetime, int]]] = {}
 last_alert_time: Dict[str, datetime] = {}
@@ -33,7 +32,7 @@ watchlist: Set[str] = set()
 tracked_alerts: Dict[str, dict] = {}
 market_pool: Dict[str, dict] = {}
 quality_score: Dict[str, int] = {}
-self_test_results: Dict[str, dict] = {}  # ticker -> {recommended, result, correct}
+self_test_results: Dict[str, dict] = {}
 current_focus: str = "secret wars"
 last_check_time = None
 recent_feedback = {"good": 0, "bad": 0}
@@ -79,11 +78,10 @@ def get_entertainment_markets(target_markets=25, max_series=180):
         return []
 
 
-def search_markets(query: str, limit=15):
-    """Search open Entertainment markets by keywords."""
+def search_markets(query: str, limit=12):
     results = []
-    q = query.lower().strip()
-    if not q:
+    q_words = [w for w in query.lower().split() if len(w) > 2]
+    if not q_words:
         return results
     try:
         resp = requests.get(
@@ -91,7 +89,7 @@ def search_markets(query: str, limit=15):
             params={"category": "Entertainment"},
             timeout=20
         )
-        series_list = resp.json().get("series", [])[:120]
+        series_list = resp.json().get("series", [])[:200]
         for s in series_list:
             if len(results) >= limit:
                 break
@@ -101,15 +99,16 @@ def search_markets(query: str, limit=15):
             try:
                 mr = requests.get(
                     f"{KALSHI_BASE}/markets",
-                    params={"series_ticker": st, "status": "open", "limit": 8},
-                    timeout=6
+                    params={"series_ticker": st, "status": "open", "limit": 6},
+                    timeout=5
                 )
                 if mr.status_code != 200:
                     continue
                 for m in mr.json().get("markets", []):
                     title = (m.get("title") or m.get("yes_sub_title") or "").lower()
                     ticker = (m.get("ticker") or "").lower()
-                    if all(word in f"{title} {ticker}" for word in q.split()):
+                    text = f"{title} {ticker}"
+                    if any(w in text for w in q_words):
                         results.append(m)
                         if len(results) >= limit:
                             break
@@ -156,7 +155,6 @@ def retest_pool():
 
 
 def run_self_test():
-    """Check tracked markets that may have closed and score them."""
     if not tracked_alerts:
         return
     tested = 0
@@ -449,7 +447,6 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
 
     action = extract_specific_action(title, ticker, price, is_scalp=is_scalp)
 
-    # Tighter filter
     if volume < 60 and not is_focus and not is_watched and q <= 0:
         return None, 0, False, None
 
@@ -627,11 +624,11 @@ async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Usage: /search Mark Ruffalo Doomsday")
         return
     query = " ".join(context.args)
-    await update.message.reply_text(f"Searching for: *{query}*...", parse_mode="Markdown")
+    await update.message.reply_text(f"Searching for: *{query}*... (may take 20-40s)", parse_mode="Markdown")
 
     results = search_markets(query)
     if not results:
-        await update.message.reply_text("No matching open markets found.")
+        await update.message.reply_text("No matching open markets found. Try fewer or different keywords.")
         return
 
     lines = [f"🔎 *Search results for:* {query}\n"]
