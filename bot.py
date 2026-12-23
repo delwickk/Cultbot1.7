@@ -1,6 +1,6 @@
 """
-Kalshi Culture Bot v3.5.1
-Startup crash fix + forced discovery when pool empty
+Kalshi Culture Bot v3.6
+Looser filters for solo testing + fallback alerts
 """
 
 import os
@@ -565,10 +565,10 @@ def is_focus_match(title, ticker, focus: str):
 def is_good_buy_price(price, is_focus, is_watched, market_type):
     try:
         if is_focus or is_watched:
-            return price <= 0.32
+            return price <= 0.35
         if market_type in ["Awards", "RT Score"]:
-            return price <= 0.25
-        return price <= 0.20
+            return price <= 0.30
+        return price <= 0.25
     except Exception:
         return False
 
@@ -580,7 +580,7 @@ def extract_specific_action(title, ticker, price, is_scalp=False, is_good_entry=
         score_match = re.search(r'(\d{2,3})\s*%?', text)
         if score_match and any(w in text for w in ["score", "rotten", "rt", "tomatometer", "metacritic"]):
             threshold = score_match.group(1)
-            if price <= 0.35:
+            if price <= 0.40:
                 return f"YES — bet score reaches {threshold}%+ (under {pct + 3}%)"
             else:
                 return f"NO — {threshold}% already priced high"
@@ -594,12 +594,12 @@ def extract_specific_action(title, ticker, price, is_scalp=False, is_good_entry=
                 f"   Cash out: {cash_out_low}–{cash_out_high}%\n"
                 f"   Stop: cut under {stop}%"
             )
-        if is_good_entry or price <= 0.22:
+        if is_good_entry or price <= 0.25:
             return f"YES under {pct + 3}%"
-        elif price >= 0.60:
+        elif price >= 0.55:
             return f"NO — price too high ({pct}%)"
         else:
-            return f"Skip for now ({pct}%)"
+            return f"Watch ({pct}%)"
     except Exception:
         return "Skip for now"
 
@@ -608,15 +608,15 @@ def simple_recommendation(title, price):
     if price is None:
         return "No price data"
     pct = int(price * 100)
-    if price <= 0.22:
+    if price <= 0.25:
         return f"YES under {pct + 3}%"
     if price <= 0.40:
         return f"YES under {pct + 4}% (watch)"
-    if price >= 0.65:
+    if price >= 0.60:
         return f"NO — price too high ({pct}%)"
-    if price >= 0.55:
+    if price >= 0.50:
         return f"NO above {pct - 3}%"
-    return f"Skip — mid price ({pct}%)"
+    return f"Watch ({pct}%)"
 
 
 def detailed_recommendation(ticker, title, price, moves=None, reviews=None, vol_trend="flat", book_note=None):
@@ -625,15 +625,15 @@ def detailed_recommendation(ticker, title, price, moves=None, reviews=None, vol_
     reasons = []
     action = extract_specific_action(title, ticker, price)
     pct = int(price * 100)
-    if price <= 0.22:
+    if price <= 0.25:
         reasons.append(f"Price is low at {pct}%")
-    elif price >= 0.60:
+    elif price >= 0.55:
         reasons.append(f"Price is high at {pct}%")
     else:
         reasons.append(f"Price is mid-range at {pct}%")
     if moves:
         m1 = moves.get("1h")
-        if m1 is not None and abs(m1) >= 5:
+        if m1 is not None and abs(m1) >= 4:
             reasons.append(f"Recent move: {m1:+.1f}% in 1h")
     if reviews and "rt" in reviews:
         reasons.append(f"Reviews: RT {reviews['rt']}")
@@ -667,56 +667,56 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
 
         q = quality_score.get(ticker, 0)
         if q > 0:
-            score += q * 8
+            score += q * 6
             reasons.append("Prior calls scored well")
             signals += 1
         elif q < 0:
-            score += q * 5
+            score += q * 4
 
         move_1h = moves.get("1h")
         move_4h = moves.get("4h")
-        strong_th = 6.0 if (is_focus or is_watched) else 9.0
-        normal_th = 4.5 if (is_focus or is_watched) else 7.0
+        strong_th = 5.0 if (is_focus or is_watched) else 7.0
+        normal_th = 3.5 if (is_focus or is_watched) else 5.0
 
         if move_1h is not None:
             abs_move = abs(move_1h)
             if abs_move >= strong_th:
                 label = "Strong Scalp"
                 is_scalp = True
-                score += 60
+                score += 50
                 confidence = "High"
                 reasons.append(f"Sharp {abs_move:.1f}% move in 1h")
                 signals += 1
             elif abs_move >= normal_th:
                 label = "Scalp"
                 is_scalp = True
-                score += 35
+                score += 28
                 reasons.append(f"{abs_move:.1f}% move in 1h")
                 signals += 1
 
-        if move_4h is not None and abs(move_4h) >= 12:
-            score += 12
+        if move_4h is not None and abs(move_4h) >= 8:
+            score += 10
             reasons.append(f"{move_4h:+.1f}% over 4h")
             signals += 1
 
         if reviews and "rt" in reviews:
             try:
                 rt = int(reviews["rt"].replace("%", ""))
-                if rt >= 80 and price < 0.45:
+                if rt >= 75 and price < 0.50:
                     label = "Hold"
-                    score += 50
+                    score += 40
                     confidence = "High"
                     reasons.append(f"Strong reviews (RT {rt}%)")
                     signals += 1
-                elif rt >= 72 and price < 0.42:
+                elif rt >= 65 and price < 0.45:
                     if label is None:
                         label = "Hold"
-                    score += 28
+                    score += 22
                     reasons.append(f"Solid reviews (RT {rt}%)")
                     signals += 1
-                elif rt <= 35 and price > 0.60:
+                elif rt <= 40 and price > 0.55:
                     label = "Fade"
-                    score += 38
+                    score += 30
                     confidence = "High"
                     reasons.append(f"Weak reviews (RT {rt}%)")
                     signals += 1
@@ -726,56 +726,57 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
         if is_good_buy_price(price, is_focus, is_watched, market_type):
             is_good_entry = True
             is_buy = True
-            score += 25
+            score += 22
             if label is None:
                 label = "Good Entry"
             reasons.append(f"Price at {price:.0%} is low")
             signals += 1
 
         if is_focus:
-            score += 28
+            score += 20
             reasons.append("Matches focus")
             signals += 1
         if is_watched:
-            score += 18
+            score += 15
             reasons.append("Pinned")
             signals += 1
         if vol_trend == "rising":
-            score += 12
+            score += 10
             reasons.append("Volume rising")
             signals += 1
-        if oi > 8000:
-            score += 8
+        if oi > 5000:
+            score += 6
             reasons.append("Decent open interest")
         if vote_boost > 0:
             reasons.append(f"Voted up ({votes.get(ticker, 0)} votes)")
             signals += 1
         if book_note == "decent":
-            score += 6
+            score += 5
             reasons.append("Decent book size")
         elif book_note == "thin":
             reasons.append("Thin book")
 
         if is_new and not reasons:
             reasons.append("Newly listed")
+            signals += 1
 
-        if signals < 2 and not is_focus and not is_watched:
+        # Looser: allow single strong signal or low price
+        if signals < 1 and not is_focus and not is_watched and price > 0.30:
             return None, 0, False, None
 
-        if score >= 65:
+        if score >= 55:
             confidence = "High"
-        elif score >= 35:
+        elif score >= 25:
             confidence = "Medium"
         else:
             confidence = "Low"
 
         action = extract_specific_action(title, ticker, price, is_scalp=is_scalp, is_good_entry=is_good_entry)
 
-        if volume < 10 and not is_focus and not is_watched and q <= 0 and vote_boost == 0:
+        # Much looser volume gate
+        if volume < 5 and not is_focus and not is_watched and q <= 0 and vote_boost == 0 and price > 0.35:
             return None, 0, False, None
-        if score < 15 and not is_focus and not is_watched and vote_boost == 0:
-            return None, 0, False, None
-        if label is None and not is_buy and not is_scalp:
+        if score < 8 and not is_focus and not is_watched and vote_boost == 0 and price > 0.30:
             return None, 0, False, None
 
         nice_title = clean_title(title)
@@ -891,16 +892,16 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
                 is_new = ticker not in seen_tickers
                 seen_tickers.add(ticker)
 
-                cooldown = 35 if any(ticker in u.get("watchlist", set()) or ticker in u.get("signals", {}) for u in users.values()) else 70
+                cooldown = 25 if any(ticker in u.get("watchlist", set()) or ticker in u.get("signals", {}) for u in users.values()) else 50
                 if ticker in last_alert_time and now - last_alert_time[ticker] < timedelta(minutes=cooldown):
                     continue
 
                 moves = get_moves(ticker, price)
                 vol_trend = get_volume_trend(ticker, volume)
                 market_type = detect_market_type(title, ticker)
-                reviews = get_review_scores(title) if is_new or (moves.get("1h") and abs(moves["1h"]) >= 5) else None
-                book_note = get_orderbook_note(ticker) if random.random() < 0.3 else None
-                vote_boost = votes.get(ticker, 0) * 4
+                reviews = get_review_scores(title) if is_new or (moves.get("1h") and abs(moves["1h"]) >= 4) else None
+                book_note = get_orderbook_note(ticker) if random.random() < 0.25 else None
+                vote_boost = votes.get(ticker, 0) * 3
 
                 result = make_recommendation(
                     ticker, title, price, moves, reviews, volume, oi, vol_trend,
@@ -915,9 +916,23 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
                 continue
 
         candidates.sort(reverse=True)
-        top = candidates[:3]
+        top = candidates[:4]
         last_check_time = now
         recent_alerts_cache = [c[2] for c in top]
+
+        # Fallback: if nothing passed, still surface the cheapest markets
+        if not top and all_markets:
+            fallback = []
+            for m in all_markets[:20]:
+                ticker = m.get("ticker")
+                title = m.get("title") or m.get("yes_sub_title") or ticker
+                price = get_market_price(m)
+                if ticker and price is not None and price <= 0.45:
+                    action = extract_specific_action(title, ticker, price, is_good_entry=(price <= 0.28))
+                    msg = f"*{clean_title(title)}*\nPrice: *{price:.0%}*\n→ *{action}*\n`{short_ticker(ticker)}`\n_Not financial advice._"
+                    fallback.append((price, ticker, msg, True, title, price))
+            fallback.sort()
+            top = [(1, t, msg, True, title, price) for _, t, msg, _, title, price in fallback[:3]]
 
         if top and context and context.bot:
             buy_emoji = get_buy_emoji()
@@ -1410,7 +1425,7 @@ def main():
     job_queue = app.job_queue
     job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=30)
 
-    logger.info("Culture Bot v3.5.1 started")
+    logger.info("Culture Bot v3.6 started")
     app.run_polling(drop_pending_updates=True)
 
 
