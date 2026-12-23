@@ -1,5 +1,5 @@
 """
-Kalshi Culture Bot - Clearer ideas
+Kalshi Culture Bot - Stable discovery + clearer ideas
 """
 
 import os
@@ -36,10 +36,14 @@ logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=lo
 logger = logging.getLogger(__name__)
 
 
-def get_entertainment_markets(max_series=120, max_markets=100):
+def get_entertainment_markets(max_series=150, max_markets=80):
     markets = []
     try:
-        resp = requests.get(f"{KALSHI_BASE}/series", params={"category": "Entertainment"}, timeout=20)
+        resp = requests.get(
+            f"{KALSHI_BASE}/series",
+            params={"category": "Entertainment"},
+            timeout=20
+        )
         resp.raise_for_status()
         series_list = resp.json().get("series", [])[:max_series]
 
@@ -48,9 +52,11 @@ def get_entertainment_markets(max_series=120, max_markets=100):
             if not st:
                 continue
             try:
-                mr = requests.get(f"{KALSHI_BASE}/markets", params={
-                    "series_ticker": st, "status": "open", "limit": 10
-                }, timeout=8)
+                mr = requests.get(
+                    f"{KALSHI_BASE}/markets",
+                    params={"series_ticker": st, "status": "open", "limit": 8},
+                    timeout=8
+                )
                 if mr.status_code == 200:
                     markets.extend(mr.json().get("markets", []))
             except Exception:
@@ -181,25 +187,25 @@ def is_focus_match(title, ticker):
 
 def quick_take(price, volume, market_type, is_focus, is_new):
     if price >= 0.70:
-        view = "Strong favorite — hard to get big upside"
+        view = "Strong favorite — limited upside"
     elif price >= 0.45:
-        view = "Moderate — needs a reason to move"
+        view = "Moderate — needs a catalyst"
     elif price >= 0.20:
-        view = "Possible value if you like the side"
+        view = "Possible value play"
     else:
-        view = "Longshot — high risk, high reward if it hits"
+        view = "Longshot — high risk / high reward"
 
-    liquidity = "Good liquidity" if volume > 800 else "Low volume (harder to trade)"
-    extra = []
+    liquidity = "Decent volume" if volume > 500 else "Low volume"
+    tags = []
     if is_focus:
-        extra.append("Matches your Focus")
+        tags.append("Focus match")
     if is_new:
-        extra.append("Just opened")
+        tags.append("New")
     if market_type != "Other":
-        extra.append(market_type)
+        tags.append(market_type)
 
-    extras = " • ".join(extra)
-    return f"{view}\n   {liquidity}" + (f"\n   {extras}" if extras else "")
+    tag_str = " • ".join(tags)
+    return f"{view}  |  {liquidity}" + (f"  |  {tag_str}" if tag_str else "")
 
 
 def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_trend, is_watched, is_new, is_focus, market_type):
@@ -267,7 +273,7 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
     if oi > 5000:
         score += 8
 
-    if volume < 200 and not is_focus and not is_watched:
+    if volume < 150 and not is_focus and not is_watched:
         return None, 0
 
     if label is None:
@@ -418,7 +424,7 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
 async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Looking at current markets...")
 
-    markets = get_entertainment_markets(max_series=80, max_markets=60)
+    markets = get_entertainment_markets(max_series=100, max_markets=70)
     ideas_list = []
 
     for m in markets:
@@ -443,9 +449,9 @@ async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
             score += 30
         if is_new:
             score += 15
-        if volume > 500:
+        if volume > 400:
             score += 10
-        if 0.15 < price < 0.40:
+        if 0.12 < price < 0.45:
             score += 12
         if market_type in ["Awards", "RT Score"]:
             score += 12
@@ -457,12 +463,12 @@ async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     top = ideas_list[:6]
 
     if not top:
-        await update.message.reply_text("No markets available right now.")
+        await update.message.reply_text("No open markets found right now. Try again in a few minutes.")
         return
 
     lines = ["💡 *Current Ideas*\n"]
     for i, (_, title, ticker, price, take) in enumerate(top, 1):
-        short_title = title[:60] + "..." if len(title) > 60 else title
+        short_title = title[:58] + "..." if len(title) > 58 else title
         lines.append(f"{i}. *{short_title}*")
         lines.append(f"   `{ticker}`")
         lines.append(f"   Price: *{price:.0%}*")
@@ -474,17 +480,15 @@ async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "🎯 *Culture Bot*\n\n"
-        "High-quality Entertainment alerts for Kalshi.\n\n"
         "*Commands:*\n"
         "/check – Scan now\n"
-        "/ideas – Ranked list with clearer takes\n"
+        "/ideas – Ranked list with takes\n"
         "/focus [topic] – Set priority\n"
-        "/watch [TICKER] – Add to watchlist\n"
+        "/watch [TICKER]\n"
         "/unwatch [TICKER]\n"
-        "/watching – Show watchlist\n"
-        "/summary – Recent best alerts\n"
-        "/status\n"
-        "/good or /bad – Feedback"
+        "/watching\n"
+        "/summary\n"
+        "/status"
     )
     await update.message.reply_text(text, parse_mode="Markdown")
 
@@ -496,109 +500,4 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Focus: *{focus_display}*\n"
         f"Watchlist: {len(watchlist)}\n"
         f"Tracked: {len(price_history)}\n"
-        f"Last check: {last_check_time.strftime('%H:%M UTC') if last_check_time else 'Never'}\n"
-        f"Feedback: Good {recent_feedback['good']} | Bad {recent_feedback['bad']}"
-    )
-    await update.message.reply_text(msg, parse_mode="Markdown")
-
-
-async def manual_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Scanning... (25-50 seconds)")
-    await check_markets_and_alert(context)
-    await update.message.reply_text("Scan finished.")
-
-
-async def summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not recent_alerts_cache:
-        await update.message.reply_text("No recent alerts. Run /check first.")
-        return
-    text = "📋 *Recent Best Alerts*\n\n" + "\n\n————————\n\n".join(recent_alerts_cache)
-    await update.message.reply_text(text, parse_mode="Markdown")
-
-
-async def focus_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global current_focus
-    if not context.args:
-        current = current_focus.title() if current_focus else "None"
-        await update.message.reply_text(
-            f"Current Focus: *{current}*\n\n`/focus Secret Wars` or `/focus clear`",
-            parse_mode="Markdown"
-        )
-        return
-    query = " ".join(context.args).strip().lower()
-    if query in ["clear", "none", "off"]:
-        current_focus = ""
-        await update.message.reply_text("Focus cleared.")
-    else:
-        current_focus = query
-        await update.message.reply_text(f"Focus set to: *{current_focus.title()}*", parse_mode="Markdown")
-
-
-async def watch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        await update.message.reply_text("Usage: /watch TICKER")
-        return
-    ticker = context.args[0].upper()
-    watchlist.add(ticker)
-    await update.message.reply_text(f"Added `{ticker}`", parse_mode="Markdown")
-
-
-async def unwatch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        await update.message.reply_text("Usage: /unwatch TICKER")
-        return
-    ticker = context.args[0].upper()
-    watchlist.discard(ticker)
-    await update.message.reply_text(f"Removed `{ticker}`", parse_mode="Markdown")
-
-
-async def watching_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not watchlist:
-        await update.message.reply_text("Watchlist empty.")
-        return
-    text = "*Watchlist:*\n" + "\n".join(f"• `{t}`" for t in sorted(watchlist))
-    await update.message.reply_text(text, parse_mode="Markdown")
-
-
-async def good(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    recent_feedback["good"] += 1
-    await update.message.reply_text("👍 Recorded.")
-
-
-async def bad(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    recent_feedback["bad"] += 1
-    await update.message.reply_text("👎 Recorded.")
-
-
-def main():
-    if not TELEGRAM_BOT_TOKEN:
-        raise ValueError("TELEGRAM_BOT_TOKEN missing")
-
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", start))
-    app.add_handler(CommandHandler("status", status))
-    app.add_handler(CommandHandler("check", manual_check))
-    app.add_handler(CommandHandler("ideas", ideas))
-    app.add_handler(CommandHandler("summary", summary))
-    app.add_handler(CommandHandler("focus", focus_cmd))
-    app.add_handler(CommandHandler("watch", watch_cmd))
-    app.add_handler(CommandHandler("unwatch", unwatch_cmd))
-    app.add_handler(CommandHandler("watching", watching_cmd))
-    app.add_handler(CommandHandler("good", good))
-    app.add_handler(CommandHandler("bad", bad))
-
-    job_queue = app.job_queue
-    job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=10)
-
-    logger.info("Culture Bot started")
-
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-
-    app.run_polling()
-
-
-if __name__ == "__main__":
-    main()
+        f"Last check: {last_check_time.strftime('%H:%M UTC') if last_check_time else
