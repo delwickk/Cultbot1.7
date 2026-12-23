@@ -1,5 +1,5 @@
 """
-Kalshi Culture Bot - Clear scalp entry + cash-out targets
+Kalshi Culture Bot - Review previous + scalp stop-loss
 """
 
 import os
@@ -28,6 +28,7 @@ volume_history: Dict[str, List[Tuple[datetime, int]]] = {}
 last_alert_time: Dict[str, datetime] = {}
 seen_tickers: Set[str] = set()
 watchlist: Set[str] = set()
+tracked_alerts: Dict[str, dict] = {}  # ticker -> {title, entry_price, is_scalp, alert_time}
 current_focus: str = "secret wars"
 last_check_time = None
 recent_feedback = {"good": 0, "bad": 0}
@@ -69,6 +70,24 @@ def get_entertainment_markets(target_markets=40, max_series=300):
     except Exception as e:
         logger.error(f"Kalshi error: {e}")
         return []
+
+
+def get_market_by_ticker(ticker):
+    try:
+        # Try to find the series first from the ticker pattern if possible
+        # Fallback: scan recent series
+        resp = requests.get(
+            f"{KALSHI_BASE}/markets",
+            params={"ticker": ticker, "limit": 1},
+            timeout=10
+        )
+        if resp.status_code == 200:
+            markets = resp.json().get("markets", [])
+            if markets:
+                return markets[0]
+        return None
+    except Exception:
+        return None
 
 
 def get_market_price(market):
@@ -198,7 +217,6 @@ def is_good_buy_price(price, is_focus, is_watched, market_type):
 def extract_specific_action(title, ticker, price, is_scalp=False):
     text = f"{title} {ticker}".lower()
 
-    # Score threshold markets
     score_match = re.search(r'(\d{2,3})\s*%?', text)
     if score_match and any(w in text for w in ["score", "rotten", "rt", "tomatometer", "metacritic"]):
         threshold = score_match.group(1)
@@ -207,14 +225,17 @@ def extract_specific_action(title, ticker, price, is_scalp=False):
         else:
             return f"Skip — score threshold {threshold}% is already priced high"
 
-    # Scalp with cash-out target
     if is_scalp:
         entry = int(price * 100) + 3
         cash_out_low = entry + 6
         cash_out_high = entry + 10
-        return f"Scalp — Entry: Buy YES under {entry}%  |  Cash out: {cash_out_low}–{cash_out_high}%"
+        stop = max(5, entry - 7)
+        return (
+            f"Scalp — Entry: Buy YES under {entry}%\n"
+            f"   Cash out: {cash_out_low}–{cash_out_high}%\n"
+            f"   Stop: cut if it drops under {stop}%"
+        )
 
-    # Regular underdog
     if price <= 0.25:
         return f"Buy YES under {int(price*100)+4}%"
     elif price >= 0.65:
@@ -402,7 +423,7 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
             continue
 
         msg, score, is_buy, action = result
-        candidates.append((score, ticker, msg, is_buy))
+        candidates.append((score, ticker, msg, is_buy, title, price, "Scalp" in (action or "")))
 
     candidates.sort(reverse=True)
     top = candidates[:3]
@@ -418,7 +439,15 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
     )
 
     if top and TELEGRAM_CHAT_ID:
-        for score, ticker, msg, is_buy in top:
+        for score, ticker, msg, is_buy, title, price, is_scalp in top:
+            # Track for later review
+            tracked_alerts[ticker] = {
+                "title": title,
+                "entry_price": price,
+                "is_scalp": is_scalp,
+                "alert_time": now
+            }
+
             if is_buy:
                 header = "🟢 *BUY ALERT* 🟢\n\n"
             else:
@@ -450,6 +479,40 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
 
     if not top:
         logger.info("No alerts passed the bar")
+
+
+async def review(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not tracked_alerts:
+        await update.message.reply_text("No previous alerts to review yet. Run /check first.")
+        return
+
+    await update.message.reply_text(f"Reviewing {len(tracked_alerts)} previous markets...")
+
+    lines = ["📋 *Previous Alerts Update*\n"]
+    now = datetime.now(timezone.utc)
+
+    for ticker, info in list(tracked_alerts.items())[:8]:
+        market = get_market_by_ticker(ticker)
+        current_price = get_market_price(market) if market else None
+        entry = info["entry_price"]
+        title = info["title"][:50] + "..." if len(info["title"]) > 50 else info["title"]
+
+        if current_price is None:
+            status = "Could not refresh"
+        else:
+            change = ((current_price - entry) / entry) * 100 if entry > 0 else 0
+            direction = "↑" if change > 0 else "↓"
+            status = f"{direction} {change:+.1f}% from entry ({entry:.0%} → {current_price:.0%})"
+
+            # Stop-loss warning for scalps
+            if info["is_scalp"] and change < -8:
+                status += "\n   ⚠️ Stop zone — consider cutting"
+
+        lines.append(f"*{title}*")
+        lines.append(f"`{ticker}`")
+        lines.append(status + "\n")
+
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
 async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -494,7 +557,7 @@ async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
     top = ideas_list[:6]
 
     if not top:
-        await update.message.reply_text("No open markets found right now. Try again in a minute.")
+        await update.message.reply_text("No open markets found right now. Try /review for previous ones or /ideas again later.")
         return
 
     lines = ["💡 *Current Ideas*\n"]
@@ -514,6 +577,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "*Commands:*\n"
         "/check – Scan now\n"
         "/ideas – Ranked list with clear actions\n"
+        "/review – Update on previous alerts\n"
         "/focus [topic] – Set priority\n"
         "/watch [TICKER]\n"
         "/unwatch [TICKER]\n"
@@ -530,7 +594,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"✅ *Status*\n\n"
         f"Focus: *{focus_display}*\n"
         f"Watchlist: {len(watchlist)}\n"
-        f"Tracked: {len(price_history)}\n"
+        f"Tracked alerts: {len(tracked_alerts)}\n"
         f"Last check: {last_check_time.strftime('%H:%M UTC') if last_check_time else 'Never'}"
     )
     await update.message.reply_text(msg, parse_mode="Markdown")
@@ -615,6 +679,7 @@ def main():
     app.add_handler(CommandHandler("status", status))
     app.add_handler(CommandHandler("check", manual_check))
     app.add_handler(CommandHandler("ideas", ideas))
+    app.add_handler(CommandHandler("review", review))
     app.add_handler(CommandHandler("summary", summary))
     app.add_handler(CommandHandler("focus", focus_cmd))
     app.add_handler(CommandHandler("watch", watch_cmd))
