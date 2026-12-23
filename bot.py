@@ -1,5 +1,5 @@
 """
-Kalshi Culture Bot - Clearer takes + special buy alerts
+Kalshi Culture Bot - Clearer buy actions
 """
 
 import os
@@ -187,7 +187,6 @@ def is_focus_match(title, ticker):
 
 
 def is_good_buy_price(price, is_focus, is_watched, market_type):
-    # Special buy conditions
     if is_focus or is_watched:
         return price <= 0.35
     if market_type in ["Awards", "RT Score"]:
@@ -224,6 +223,7 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
     label = None
     confidence = "Medium"
     is_buy = False
+    action = None
 
     move_1h = moves.get("1h")
     move_4h = moves.get("4h")
@@ -291,12 +291,13 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
         if label is None:
             label = "Good Buy Price"
             reasons.append("Attractive entry price")
+        action = f"Buy YES under {int(price * 100) + 3}%"
 
     if volume < 100 and not is_focus and not is_watched:
-        return None, 0, False
+        return None, 0, False, None
 
     if label is None:
-        return None, 0, False
+        return None, 0, False, None
 
     lines = [f"*{title}*", f"`{ticker}`", f"Price: *{price:.0%}*"]
 
@@ -320,10 +321,12 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
     lines.append(" | ".join(tags))
 
     lines.append(f"\n→ *{label}*")
+    if action:
+        lines.append(f"**Action:** {action}")
     if reasons:
         lines.append("Reason: " + " • ".join(reasons))
 
-    return "\n".join(lines), score, is_buy
+    return "\n".join(lines), score, is_buy, action
 
 
 async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
@@ -392,7 +395,7 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
         if result[0] is None:
             continue
 
-        msg, score, is_buy = result
+        msg, score, is_buy, action = result
         candidates.append((score, ticker, msg, is_buy))
 
     candidates.sort(reverse=True)
