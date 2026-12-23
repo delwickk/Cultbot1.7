@@ -1,6 +1,6 @@
 """
-Kalshi Culture Bot v3.3
-Better pin/search + clear watchlist + simple vs detailed recs
+Kalshi Culture Bot v3.4
+Clear YES/NO recommendations
 """
 
 import os
@@ -585,58 +585,61 @@ def is_good_buy_price(price, is_focus, is_watched, market_type):
 def extract_specific_action(title, ticker, price, is_scalp=False, is_good_entry=False):
     try:
         text = f"{title} {ticker}".lower()
+        pct = int(price * 100)
         score_match = re.search(r'(\d{2,3})\s*%?', text)
         if score_match and any(w in text for w in ["score", "rotten", "rt", "tomatometer", "metacritic"]):
             threshold = score_match.group(1)
             if price <= 0.35:
-                return f"Good Entry — Bet score reaches {threshold}%+ (Buy YES under {int(price*100)+3}%)"
+                return f"YES — bet score reaches {threshold}%+ (under {pct + 3}%)"
             else:
-                return f"Skip — {threshold}% threshold already priced high"
+                return f"NO — {threshold}% already priced high"
         if is_scalp:
-            entry = int(price * 100) + 2
+            entry = pct + 2
             cash_out_low = entry + 5
             cash_out_high = entry + 9
             stop = max(4, entry - 6)
             return (
-                f"Scalp — Entry: Buy YES under {entry}%\n"
+                f"YES Scalp — Entry under {entry}%\n"
                 f"   Cash out: {cash_out_low}–{cash_out_high}%\n"
                 f"   Stop: cut under {stop}%"
             )
         if is_good_entry or price <= 0.22:
-            return f"Good Entry — Buy YES under {int(price*100)+3}%"
+            return f"YES under {pct + 3}%"
         elif price >= 0.60:
-            return "Skip — price too high"
+            return f"NO — price too high ({pct}%)"
         else:
-            return "Skip for now"
+            return f"Skip for now ({pct}%)"
     except Exception:
         return "Skip for now"
 
 
 def simple_recommendation(title, price):
-    """Short rec used on pin and watchlist."""
     if price is None:
         return "No price data"
+    pct = int(price * 100)
     if price <= 0.22:
-        return f"Good Entry — under {int(price*100)+3}%"
+        return f"YES under {pct + 3}%"
     if price <= 0.40:
-        return "Watch — neutral price"
-    if price >= 0.60:
-        return "Skip — high price"
-    return "Neutral"
+        return f"YES under {pct + 4}% (watch)"
+    if price >= 0.65:
+        return f"NO — price too high ({pct}%)"
+    if price >= 0.55:
+        return f"NO above {pct - 3}%"
+    return f"Skip — mid price ({pct}%)"
 
 
 def detailed_recommendation(ticker, title, price, moves=None, reviews=None, vol_trend="flat", book_note=None):
-    """Full rec used in /search."""
     if price is None:
         return "No price data available."
     reasons = []
     action = extract_specific_action(title, ticker, price)
+    pct = int(price * 100)
     if price <= 0.22:
-        reasons.append(f"Price is low at {price:.0%}")
+        reasons.append(f"Price is low at {pct}%")
     elif price >= 0.60:
-        reasons.append(f"Price is high at {price:.0%}")
+        reasons.append(f"Price is high at {pct}%")
     else:
-        reasons.append(f"Price is mid-range at {price:.0%}")
+        reasons.append(f"Price is mid-range at {pct}%")
     if moves:
         m1 = moves.get("1h")
         if m1 is not None and abs(m1) >= 5:
@@ -651,7 +654,7 @@ def detailed_recommendation(ticker, title, price, moves=None, reviews=None, vol_
         reasons.append("Limited data")
     lines = [
         f"*{clean_title(title)}*",
-        f"Price: *{price:.0%}*",
+        f"Price: *{pct}%*",
         f"→ *{action}*",
         "Why: " + " • ".join(reasons),
         f"`{short_ticker(ticker)}`",
@@ -950,7 +953,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ensure_user(cid)
     text = (
         "🔔 *Culture Bot*\n\n"
-        "/search [keywords] — detailed rec\n"
+        "/search [keywords] — detailed YES/NO rec\n"
         "/pin [keywords] — pin a real market\n"
         "/watching — your pins\n"
         "/clearwatch — clear watchlist\n"
@@ -967,10 +970,10 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     text = (
         "*Commands*\n\n"
-        "/search [keywords] — full detailed rec\n"
+        "/search [keywords] — full YES/NO rec\n"
         "/pin [keywords] — pin real market\n"
         "/unpin [TICKER]\n"
-        "/watching — simple status on pins\n"
+        "/watching — simple YES/NO on pins\n"
         "/clearwatch — clear all pins\n"
         "/focus [topic]\n"
         "/alerts all|watchlist|focus\n"
@@ -1402,7 +1405,7 @@ def main():
     job_queue = app.job_queue
     job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=20)
 
-    logger.info("Culture Bot v3.3 started")
+    logger.info("Culture Bot v3.4 started")
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     app.run_polling()
