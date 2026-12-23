@@ -1,6 +1,6 @@
 """
-Kalshi Culture Bot v3.0
-Full free-plan version
+Kalshi Culture Bot v3.2
+Clean titles primary, short tickers secondary
 """
 
 import os
@@ -50,6 +50,7 @@ market_pool: Dict[str, dict] = {}
 quality_score: Dict[str, int] = {}
 self_test_results: Dict[str, dict] = {}
 candle_cache: Dict[str, list] = {}
+ticker_titles: Dict[str, str] = {}
 last_check_time = None
 recent_alerts_cache: List[str] = []
 discovery_offset = 0
@@ -61,7 +62,7 @@ logger = logging.getLogger(__name__)
 
 
 def load_state():
-    global users, votes, quality_score, self_test_results, discovery_offset, scan_mode, closed_results
+    global users, votes, quality_score, self_test_results, discovery_offset, scan_mode, closed_results, ticker_titles
     if not STATE_FILE.exists():
         return
     try:
@@ -81,6 +82,7 @@ def load_state():
         discovery_offset = int(data.get("discovery_offset", 0))
         scan_mode = data.get("scan_mode", "new")
         closed_results = data.get("closed_results", {})
+        ticker_titles = data.get("ticker_titles", {})
         logger.info(f"State loaded ({len(users)} users)")
     except Exception as e:
         logger.error(f"Load state failed: {e}")
@@ -104,6 +106,7 @@ def save_state():
             "discovery_offset": discovery_offset,
             "scan_mode": scan_mode,
             "closed_results": closed_results,
+            "ticker_titles": ticker_titles,
         }
         STATE_FILE.write_text(json.dumps(data))
     except Exception as e:
@@ -121,6 +124,30 @@ def is_allowed(chat_id: str) -> bool:
 
 def is_admin(chat_id: str) -> bool:
     return chat_id == OWNER_CHAT_ID
+
+
+def clean_title(title: str, max_len: int = 60) -> str:
+    if not title:
+        return "Unknown market"
+    cleaned = re.sub(r'\s+', ' ', title).strip()
+    # Drop common trailing junk
+    cleaned = re.sub(r'\s*\?$', '', cleaned)
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len-3].rstrip() + "..."
+    return cleaned
+
+
+def short_ticker(ticker: str) -> str:
+    """Very short display version of ticker."""
+    if not ticker:
+        return ""
+    # Prefer the last meaningful segment
+    parts = ticker.split("-")
+    if len(parts) >= 2:
+        return parts[-1][:12]
+    if len(ticker) > 14:
+        return ticker[-10:]
+    return ticker
 
 
 def get_buy_emoji():
@@ -316,6 +343,8 @@ def update_pool_from_discovery(markets):
             if ticker:
                 m["_series"] = m.get("series_ticker")
                 market_pool[ticker] = m
+                title = m.get("title") or m.get("yes_sub_title") or ticker
+                ticker_titles[ticker] = clean_title(title)
         trim_pool()
     except Exception:
         pass
@@ -340,6 +369,8 @@ def retest_pool():
                     if m.get("ticker") == ticker:
                         m["_series"] = series
                         market_pool[ticker] = m
+                        title = m.get("title") or m.get("yes_sub_title") or ticker
+                        ticker_titles[ticker] = clean_title(title)
                         break
         except Exception:
             continue
@@ -708,7 +739,9 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
         if label is None and not is_buy and not is_scalp:
             return None, 0, False, None
 
-        lines = [f"*{title}*", f"`{ticker}`", f"Price: *{price:.0%}*"]
+        nice_title = clean_title(title)
+        # Title first and dominant. Ticker small and secondary.
+        lines = [f"*{nice_title}*", f"Price: *{price:.0%}*"]
         move_parts = []
         if move_1h is not None:
             move_parts.append(f"1h {move_1h:+.1f}%")
@@ -736,7 +769,8 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
         lines.append(f"Signals agreed: {signals}")
         if reasons:
             lines.append("Why: " + " • ".join(reasons))
-        lines.append("\n_Not financial advice._")
+        lines.append(f"\n`{short_ticker(ticker)}`")
+        lines.append("_Not financial advice._")
         return "\n".join(lines), score, is_buy, action
     except Exception as e:
         logger.warning(f"Recommendation failed: {e}")
@@ -873,7 +907,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "🔔 *Culture Bot*\n\n"
         "/search [keywords] — find a bet\n"
-        "/pin [TICKER] — add to watchlist\n"
+        "/pin [TICKER or keywords] — add to watchlist\n"
         "/watching — your pins & signals\n"
         "/alerts all|watchlist|focus\n"
         "/votes — leaderboard\n"
@@ -891,7 +925,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "*Commands*\n\n"
         "/search [keywords]\n"
-        "/pin [TICKER] /unpin [TICKER]\n"
+        "/pin [TICKER or keywords] /unpin [TICKER]\n"
         "/watching\n"
         "/focus [topic]\n"
         "/alerts all|watchlist|focus\n"
@@ -958,7 +992,7 @@ async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ticker = m.get("ticker")
         title = m.get("title") or m.get("yes_sub_title") or ticker
         price = get_market_price(m)
-        short = title[:50] + "..." if len(title) > 50 else title
+        nice = clean_title(title, 55)
         price_str = f"{price:.0%}" if price is not None else "N/A"
         rec = "—"
         if price is not None:
@@ -968,7 +1002,7 @@ async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 rec = "Skip — high"
             else:
                 rec = "Neutral"
-        lines.append(f"*{short}*\n`{ticker}`\nPrice: *{price_str}*\n→ *{rec}*\nPin: /pin {ticker}\n")
+        lines.append(f"*{nice}*\nPrice: *{price_str}*\n→ *{rec}*\nPin: /pin {ticker}\n`{short_ticker(ticker)}`\n")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
@@ -1001,9 +1035,9 @@ async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     lines = ["💡 *Ideas*\n"]
     for i, (_, title, ticker, price, rec, v) in enumerate(top, 1):
-        short = title[:48] + "..." if len(title) > 48 else title
+        nice = clean_title(title, 50)
         vote_str = f" ({v} votes)" if v else ""
-        lines.append(f"{i}. *{short}*{vote_str}\n   `{ticker}`\n   Price: *{price:.0%}*\n   → *{rec}*\n")
+        lines.append(f"{i}. *{nice}*{vote_str}\n   Price: *{price:.0%}*\n   → *{rec}*\n   `{short_ticker(ticker)}`\n")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
@@ -1019,19 +1053,19 @@ async def review(update: Update, context: ContextTypes.DEFAULT_TYPE):
         market = market_pool.get(ticker)
         current = get_market_price(market) if market else None
         entry = info["entry_price"]
-        title = info["title"][:42] + "..." if len(info["title"]) > 42 else info["title"]
+        title = clean_title(info["title"], 48)
         if current is None:
             status = "Not in pool"
         else:
             chg = ((current - entry) / entry) * 100 if entry > 0 else 0
             status = f"{chg:+.1f}% from entry"
-        lines.append(f"*{title}*\n`{ticker}`\n{status}\n")
+        lines.append(f"*{title}*\n{status}\n`{short_ticker(ticker)}`\n")
     if closed_results:
         lines.append("\n*Recent Closed*\n")
         for ticker, info in list(closed_results.items())[:4]:
             label = "💰 WON" if info.get("correct") else "🪦 LOST"
-            title = info.get("title", ticker)[:38]
-            lines.append(f"{label} — {title}\n`{ticker}`\n")
+            title = clean_title(info.get("title", ticker), 42)
+            lines.append(f"{label} — {title}\n`{short_ticker(ticker)}`\n")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
@@ -1045,8 +1079,8 @@ async def results_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = [f"📋 *Recent Results*\n{get_self_test_record()}\n"]
     for ticker, info in list(closed_results.items())[:8]:
         label = "💰 WON" if info.get("correct") else "🪦 LOST"
-        title = info.get("title", ticker)[:42]
-        lines.append(f"{label}\n*{title}*\n`{ticker}`\n")
+        title = clean_title(info.get("title", ticker), 48)
+        lines.append(f"{label}\n*{title}*\n`{short_ticker(ticker)}`\n")
     lines.append("\n_Shown for 4 days after close._")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
@@ -1076,12 +1110,52 @@ async def pin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     ensure_user(cid)
     if not context.args:
-        await update.message.reply_text("Usage: /pin TICKER")
+        await update.message.reply_text("Usage: /pin TICKER or /pin mark ruffalo")
         return
-    ticker = context.args[0].upper()
+
+    raw = " ".join(context.args).strip()
+    if " " not in raw and (raw.isupper() or raw.upper().startswith("KX") or len(raw) > 8):
+        ticker = raw.upper()
+        users[cid]["watchlist"].add(ticker)
+        save_state()
+        nice = ticker_titles.get(ticker, ticker)
+        await update.message.reply_text(f"📍 Pinned *{nice}*\n`{short_ticker(ticker)}`", parse_mode="Markdown")
+        return
+
+    await update.message.reply_text(f"Looking for: *{raw}*...", parse_mode="Markdown")
+    results = search_markets(raw, limit=5)
+    if not results:
+        await update.message.reply_text("No matching open markets. Try a shorter keyword or /search first.")
+        return
+
+    if len(results) == 1:
+        m = results[0]
+        ticker = m.get("ticker")
+        title = m.get("title") or m.get("yes_sub_title") or ticker
+        users[cid]["watchlist"].add(ticker)
+        ticker_titles[ticker] = clean_title(title)
+        save_state()
+        await update.message.reply_text(
+            f"📍 Pinned *{clean_title(title)}*\n`{short_ticker(ticker)}`",
+            parse_mode="Markdown"
+        )
+        return
+
+    m = results[0]
+    ticker = m.get("ticker")
+    title = m.get("title") or m.get("yes_sub_title") or ticker
     users[cid]["watchlist"].add(ticker)
+    ticker_titles[ticker] = clean_title(title)
     save_state()
-    await update.message.reply_text(f"📍 Pinned `{ticker}`", parse_mode="Markdown")
+
+    lines = [f"📍 Pinned best match:\n*{clean_title(title)}*\n`{short_ticker(ticker)}`\n"]
+    if len(results) > 1:
+        lines.append("\nOther matches:")
+        for other in results[1:4]:
+            ot = other.get("ticker")
+            otitle = other.get("title") or other.get("yes_sub_title") or ot
+            lines.append(f"• {clean_title(otitle, 42)}\n  /pin {ot}")
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
 async def unpin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1095,7 +1169,7 @@ async def unpin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ticker = context.args[0].upper()
     users[cid]["watchlist"].discard(ticker)
     save_state()
-    await update.message.reply_text(f"Unpinned `{ticker}`", parse_mode="Markdown")
+    await update.message.reply_text(f"Unpinned `{short_ticker(ticker)}`", parse_mode="Markdown")
 
 
 async def watching_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1112,12 +1186,14 @@ async def watching_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if wl:
         lines.append("📍 *Watchlist*\n")
         for t in sorted(wl):
-            lines.append(f"• `{t}`")
+            nice = ticker_titles.get(t, t)
+            lines.append(f"• *{nice}*\n  `{short_ticker(t)}`")
         lines.append("")
     if signals:
         lines.append("📌 *Signals*\n")
         for t, p in signals.items():
-            lines.append(f"• `{t}` — under {int(p*100)}%")
+            nice = ticker_titles.get(t, t)
+            lines.append(f"• *{nice}* — under {int(p*100)}%\n  `{short_ticker(t)}`")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
@@ -1155,7 +1231,8 @@ async def signal_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     users[cid]["signals"][ticker] = price
     save_state()
-    await update.message.reply_text(f"📌 Signal set: `{ticker}` under {int(price*100)}%", parse_mode="Markdown")
+    nice = ticker_titles.get(ticker, ticker)
+    await update.message.reply_text(f"📌 Signal set: *{nice}* under {int(price*100)}%\n`{short_ticker(ticker)}`", parse_mode="Markdown")
 
 
 async def vote_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1168,7 +1245,7 @@ async def vote_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ticker = context.args[0].upper()
     votes[ticker] = votes.get(ticker, 0) + 1
     save_state()
-    await update.message.reply_text(f"Voted for `{ticker}` (now {votes[ticker]} votes)", parse_mode="Markdown")
+    await update.message.reply_text(f"Voted for `{short_ticker(ticker)}` (now {votes[ticker]} votes)", parse_mode="Markdown")
 
 
 async def votes_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1181,7 +1258,8 @@ async def votes_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     top = sorted(votes.items(), key=lambda x: -x[1])[:10]
     lines = ["🎰 *Leaderboard*\n"]
     for i, (t, v) in enumerate(top, 1):
-        lines.append(f"{i}. `{t}` — {v} votes")
+        nice = ticker_titles.get(t, t)
+        lines.append(f"{i}. *{nice}* — {v} votes\n   `{short_ticker(t)}`")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
@@ -1283,7 +1361,7 @@ def main():
     job_queue = app.job_queue
     job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=20)
 
-    logger.info("Culture Bot v3.0 started")
+    logger.info("Culture Bot v3.2 started")
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     app.run_polling()
