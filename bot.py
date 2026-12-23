@@ -426,4 +426,101 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def manual_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Scanning...
+    await update.message.reply_text("Scanning... (25-50 seconds)")
+    await check_markets_and_alert(context)
+    await update.message.reply_text("Scan finished.")
+
+
+async def summary(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not recent_alerts_cache:
+        await update.message.reply_text("No recent alerts. Run /check first.")
+        return
+    text = "📋 *Recent Best Alerts*\n\n" + "\n\n————————\n\n".join(recent_alerts_cache)
+    await update.message.reply_text(text, parse_mode="Markdown")
+
+
+async def focus_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global current_focus
+    if not context.args:
+        current = current_focus.title() if current_focus else "None"
+        await update.message.reply_text(
+            f"Current Focus: *{current}*\n\n`/focus Secret Wars` or `/focus clear`",
+            parse_mode="Markdown"
+        )
+        return
+    query = " ".join(context.args).strip().lower()
+    if query in ["clear", "none", "off"]:
+        current_focus = ""
+        await update.message.reply_text("Focus cleared.")
+    else:
+        current_focus = query
+        await update.message.reply_text(f"Focus set to: *{current_focus.title()}*", parse_mode="Markdown")
+
+
+async def watch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /watch TICKER")
+        return
+    ticker = context.args[0].upper()
+    watchlist.add(ticker)
+    await update.message.reply_text(f"Added `{ticker}`", parse_mode="Markdown")
+
+
+async def unwatch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /unwatch TICKER")
+        return
+    ticker = context.args[0].upper()
+    watchlist.discard(ticker)
+    await update.message.reply_text(f"Removed `{ticker}`", parse_mode="Markdown")
+
+
+async def watching_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not watchlist:
+        await update.message.reply_text("Watchlist empty.")
+        return
+    text = "*Watchlist:*\n" + "\n".join(f"• `{t}`" for t in sorted(watchlist))
+    await update.message.reply_text(text, parse_mode="Markdown")
+
+
+async def good(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    recent_feedback["good"] += 1
+    await update.message.reply_text("👍 Recorded.")
+
+
+async def bad(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    recent_feedback["bad"] += 1
+    await update.message.reply_text("👎 Recorded.")
+
+
+def main():
+    if not TELEGRAM_BOT_TOKEN:
+        raise ValueError("TELEGRAM_BOT_TOKEN missing")
+
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", start))
+    app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("check", manual_check))
+    app.add_handler(CommandHandler("summary", summary))
+    app.add_handler(CommandHandler("focus", focus_cmd))
+    app.add_handler(CommandHandler("watch", watch_cmd))
+    app.add_handler(CommandHandler("unwatch", unwatch_cmd))
+    app.add_handler(CommandHandler("watching", watching_cmd))
+    app.add_handler(CommandHandler("good", good))
+    app.add_handler(CommandHandler("bad", bad))
+
+    job_queue = app.job_queue
+    job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=10)
+
+    logger.info("Culture Bot (Debug) started")
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
