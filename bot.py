@@ -1,5 +1,5 @@
 """
-Kalshi Culture Bot
+Kalshi Culture Bot - Clearer takes + special buy alerts
 """
 
 import os
@@ -186,15 +186,24 @@ def is_focus_match(title, ticker):
     return all(word in text for word in current_focus.lower().split())
 
 
+def is_good_buy_price(price, is_focus, is_watched, market_type):
+    # Special buy conditions
+    if is_focus or is_watched:
+        return price <= 0.35
+    if market_type in ["Awards", "RT Score"]:
+        return price <= 0.28
+    return price <= 0.22
+
+
 def quick_take(price, volume, market_type, is_focus, is_new):
     if price >= 0.70:
-        view = "Strong favorite — limited upside"
+        view = "Skip for now — too expensive for the upside"
     elif price >= 0.45:
-        view = "Moderate — needs a catalyst"
+        view = "Moderate — only if you have a strong reason"
     elif price >= 0.20:
-        view = "Possible value play"
+        view = "Possible value if you like the side"
     else:
-        view = "Longshot — high risk / high reward"
+        view = "Looks interesting as a longshot"
 
     liquidity = "Decent volume" if volume > 400 else "Low volume"
     tags = []
@@ -214,6 +223,7 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
     reasons = []
     label = None
     confidence = "Medium"
+    is_buy = False
 
     move_1h = moves.get("1h")
     move_4h = moves.get("4h")
@@ -274,11 +284,19 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
     if oi > 5000:
         score += 8
 
+    # Special buy price check
+    if is_good_buy_price(price, is_focus, is_watched, market_type):
+        is_buy = True
+        score += 25
+        if label is None:
+            label = "Good Buy Price"
+            reasons.append("Attractive entry price")
+
     if volume < 100 and not is_focus and not is_watched:
-        return None, 0
+        return None, 0, False
 
     if label is None:
-        return None, 0
+        return None, 0, False
 
     lines = [f"*{title}*", f"`{ticker}`", f"Price: *{price:.0%}*"]
 
@@ -305,7 +323,7 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
     if reasons:
         lines.append("Reason: " + " • ".join(reasons))
 
-    return "\n".join(lines), score
+    return "\n".join(lines), score, is_buy
 
 
 async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
@@ -374,8 +392,8 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
         if result[0] is None:
             continue
 
-        msg, score = result
-        candidates.append((score, ticker, msg))
+        msg, score, is_buy = result
+        candidates.append((score, ticker, msg, is_buy))
 
     candidates.sort(reverse=True)
     top = candidates[:3]
@@ -391,21 +409,24 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
     )
 
     if top and TELEGRAM_CHAT_ID:
-        header = f"🎯 *Culture Alerts*\n{now.strftime('%H:%M UTC')}\n\n"
-        body = "\n\n————————————\n\n".join(c[2] for c in top)
-        try:
-            bot = context.bot if context else None
-            if bot:
-                await bot.send_message(
-                    chat_id=TELEGRAM_CHAT_ID,
-                    text=header + body,
-                    parse_mode="Markdown",
-                    disable_web_page_preview=True
-                )
-            for _, ticker, _ in top:
+        for score, ticker, msg, is_buy in top:
+            if is_buy:
+                header = "🟢 *BUY ALERT* 🟢\nGood price detected\n\n"
+            else:
+                header = "🎯 *Culture Alert*\n\n"
+
+            try:
+                bot = context.bot if context else None
+                if bot:
+                    await bot.send_message(
+                        chat_id=TELEGRAM_CHAT_ID,
+                        text=header + msg,
+                        parse_mode="Markdown",
+                        disable_web_page_preview=True
+                    )
                 last_alert_time[ticker] = now
-        except Exception as e:
-            logger.error(f"Send failed: {e}")
+            except Exception as e:
+                logger.error(f"Send failed: {e}")
 
     try:
         bot = context.bot if context else None
