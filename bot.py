@@ -1,10 +1,11 @@
 """
-Kalshi Culture Bot - Clearer buy actions
+Kalshi Culture Bot - Clear scalp entry + cash-out targets
 """
 
 import os
 import asyncio
 import logging
+import re
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Tuple, Set
 
@@ -194,27 +195,32 @@ def is_good_buy_price(price, is_focus, is_watched, market_type):
     return price <= 0.22
 
 
-def quick_take(price, volume, market_type, is_focus, is_new):
-    if price >= 0.70:
-        view = "Skip for now — too expensive for the upside"
-    elif price >= 0.45:
-        view = "Moderate — only if you have a strong reason"
-    elif price >= 0.20:
-        view = "Possible value if you like the side"
+def extract_specific_action(title, ticker, price, is_scalp=False):
+    text = f"{title} {ticker}".lower()
+
+    # Score threshold markets
+    score_match = re.search(r'(\d{2,3})\s*%?', text)
+    if score_match and any(w in text for w in ["score", "rotten", "rt", "tomatometer", "metacritic"]):
+        threshold = score_match.group(1)
+        if price <= 0.40:
+            return f"Bet the score reaches {threshold}%+ (Buy YES under {int(price*100)+4}%)"
+        else:
+            return f"Skip — score threshold {threshold}% is already priced high"
+
+    # Scalp with cash-out target
+    if is_scalp:
+        entry = int(price * 100) + 3
+        cash_out_low = entry + 6
+        cash_out_high = entry + 10
+        return f"Scalp — Entry: Buy YES under {entry}%  |  Cash out: {cash_out_low}–{cash_out_high}%"
+
+    # Regular underdog
+    if price <= 0.25:
+        return f"Buy YES under {int(price*100)+4}%"
+    elif price >= 0.65:
+        return "Skip — too expensive"
     else:
-        view = "Looks interesting as a longshot"
-
-    liquidity = "Decent volume" if volume > 400 else "Low volume"
-    tags = []
-    if is_focus:
-        tags.append("Focus match")
-    if is_new:
-        tags.append("New")
-    if market_type != "Other":
-        tags.append(market_type)
-
-    tag_str = " • ".join(tags)
-    return f"{view}  |  {liquidity}" + (f"  |  {tag_str}" if tag_str else "")
+        return "Skip for now"
 
 
 def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_trend, is_watched, is_new, is_focus, market_type):
@@ -223,7 +229,7 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
     label = None
     confidence = "Medium"
     is_buy = False
-    action = None
+    is_scalp = False
 
     move_1h = moves.get("1h")
     move_4h = moves.get("4h")
@@ -235,11 +241,13 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
         abs_move = abs(move_1h)
         if abs_move >= strong_th:
             label = "Strong Scalp"
+            is_scalp = True
             score += 60
             confidence = "High"
             reasons.append(f"Sharp {abs_move:.1f}% in 1h")
         elif abs_move >= normal_th:
             label = "Scalp"
+            is_scalp = True
             score += 34
             reasons.append(f"{abs_move:.1f}% in 1h")
 
@@ -284,19 +292,18 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
     if oi > 5000:
         score += 8
 
-    # Special buy price check
     if is_good_buy_price(price, is_focus, is_watched, market_type):
         is_buy = True
         score += 25
         if label is None:
             label = "Good Buy Price"
-            reasons.append("Attractive entry price")
-        action = f"Buy YES under {int(price * 100) + 3}%"
+
+    action = extract_specific_action(title, ticker, price, is_scalp=is_scalp)
 
     if volume < 100 and not is_focus and not is_watched:
         return None, 0, False, None
 
-    if label is None:
+    if label is None and not is_buy and not is_scalp:
         return None, 0, False, None
 
     lines = [f"*{title}*", f"`{ticker}`", f"Price: *{price:.0%}*"]
@@ -318,11 +325,10 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
     if is_new: tags.append("New")
     if market_type != "Other": tags.append(market_type)
     tags.append(confidence)
-    lines.append(" | ".join(tags))
+    if tags:
+        lines.append(" | ".join(tags))
 
-    lines.append(f"\n→ *{label}*")
-    if action:
-        lines.append(f"**Action:** {action}")
+    lines.append(f"\n→ *{action}*")
     if reasons:
         lines.append("Reason: " + " • ".join(reasons))
 
@@ -414,7 +420,7 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
     if top and TELEGRAM_CHAT_ID:
         for score, ticker, msg, is_buy in top:
             if is_buy:
-                header = "🟢 *BUY ALERT* 🟢\nGood price detected\n\n"
+                header = "🟢 *BUY ALERT* 🟢\n\n"
             else:
                 header = "🎯 *Culture Alert*\n\n"
 
@@ -476,13 +482,13 @@ async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
             score += 15
         if volume > 300:
             score += 10
-        if 0.10 < price < 0.50:
-            score += 12
+        if 0.10 < price < 0.40:
+            score += 15
         if market_type in ["Awards", "RT Score"]:
             score += 12
 
-        take = quick_take(price, volume, market_type, is_focus, is_new)
-        ideas_list.append((score, title, ticker, price, take))
+        rec = extract_specific_action(title, ticker, price)
+        ideas_list.append((score, title, ticker, price, rec))
 
     ideas_list.sort(reverse=True)
     top = ideas_list[:6]
@@ -492,12 +498,12 @@ async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     lines = ["💡 *Current Ideas*\n"]
-    for i, (_, title, ticker, price, take) in enumerate(top, 1):
-        short_title = title[:58] + "..." if len(title) > 58 else title
+    for i, (_, title, ticker, price, rec) in enumerate(top, 1):
+        short_title = title[:55] + "..." if len(title) > 55 else title
         lines.append(f"{i}. *{short_title}*")
         lines.append(f"   `{ticker}`")
         lines.append(f"   Price: *{price:.0%}*")
-        lines.append(f"   {take}\n")
+        lines.append(f"   → *{rec}*\n")
 
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
@@ -507,7 +513,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🎯 *Culture Bot*\n\n"
         "*Commands:*\n"
         "/check – Scan now\n"
-        "/ideas – Ranked list with takes\n"
+        "/ideas – Ranked list with clear actions\n"
         "/focus [topic] – Set priority\n"
         "/watch [TICKER]\n"
         "/unwatch [TICKER]\n"
