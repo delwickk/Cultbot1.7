@@ -1,6 +1,6 @@
 """
-Kalshi Culture Bot v3.2
-Clean titles primary, short tickers secondary
+Kalshi Culture Bot v3.3
+Better pin/search + clear watchlist + simple vs detailed recs
 """
 
 import os
@@ -130,7 +130,6 @@ def clean_title(title: str, max_len: int = 60) -> str:
     if not title:
         return "Unknown market"
     cleaned = re.sub(r'\s+', ' ', title).strip()
-    # Drop common trailing junk
     cleaned = re.sub(r'\s*\?$', '', cleaned)
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len-3].rstrip() + "..."
@@ -138,10 +137,8 @@ def clean_title(title: str, max_len: int = 60) -> str:
 
 
 def short_ticker(ticker: str) -> str:
-    """Very short display version of ticker."""
     if not ticker:
         return ""
-    # Prefer the last meaningful segment
     parts = ticker.split("-")
     if len(parts) >= 2:
         return parts[-1][:12]
@@ -615,6 +612,54 @@ def extract_specific_action(title, ticker, price, is_scalp=False, is_good_entry=
         return "Skip for now"
 
 
+def simple_recommendation(title, price):
+    """Short rec used on pin and watchlist."""
+    if price is None:
+        return "No price data"
+    if price <= 0.22:
+        return f"Good Entry — under {int(price*100)+3}%"
+    if price <= 0.40:
+        return "Watch — neutral price"
+    if price >= 0.60:
+        return "Skip — high price"
+    return "Neutral"
+
+
+def detailed_recommendation(ticker, title, price, moves=None, reviews=None, vol_trend="flat", book_note=None):
+    """Full rec used in /search."""
+    if price is None:
+        return "No price data available."
+    reasons = []
+    action = extract_specific_action(title, ticker, price)
+    if price <= 0.22:
+        reasons.append(f"Price is low at {price:.0%}")
+    elif price >= 0.60:
+        reasons.append(f"Price is high at {price:.0%}")
+    else:
+        reasons.append(f"Price is mid-range at {price:.0%}")
+    if moves:
+        m1 = moves.get("1h")
+        if m1 is not None and abs(m1) >= 5:
+            reasons.append(f"Recent move: {m1:+.1f}% in 1h")
+    if reviews and "rt" in reviews:
+        reasons.append(f"Reviews: RT {reviews['rt']}")
+    if vol_trend == "rising":
+        reasons.append("Volume is rising")
+    if book_note:
+        reasons.append(f"Book looks {book_note}")
+    if not reasons:
+        reasons.append("Limited data")
+    lines = [
+        f"*{clean_title(title)}*",
+        f"Price: *{price:.0%}*",
+        f"→ *{action}*",
+        "Why: " + " • ".join(reasons),
+        f"`{short_ticker(ticker)}`",
+        "_Not financial advice._"
+    ]
+    return "\n".join(lines)
+
+
 def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_trend, is_watched, is_new, is_focus, market_type, vote_boost=0, book_note=None):
     try:
         score = vote_boost
@@ -740,7 +785,6 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
             return None, 0, False, None
 
         nice_title = clean_title(title)
-        # Title first and dominant. Ticker small and secondary.
         lines = [f"*{nice_title}*", f"Price: *{price:.0%}*"]
         move_parts = []
         if move_1h is not None:
@@ -906,12 +950,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ensure_user(cid)
     text = (
         "🔔 *Culture Bot*\n\n"
-        "/search [keywords] — find a bet\n"
-        "/pin [TICKER or keywords] — add to watchlist\n"
-        "/watching — your pins & signals\n"
+        "/search [keywords] — detailed rec\n"
+        "/pin [keywords] — pin a real market\n"
+        "/watching — your pins\n"
+        "/clearwatch — clear watchlist\n"
         "/alerts all|watchlist|focus\n"
-        "/votes — leaderboard\n"
-        "/results — closed calls\n"
         "/check — scan now\n"
         "/help — more commands"
     )
@@ -924,9 +967,11 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     text = (
         "*Commands*\n\n"
-        "/search [keywords]\n"
-        "/pin [TICKER or keywords] /unpin [TICKER]\n"
-        "/watching\n"
+        "/search [keywords] — full detailed rec\n"
+        "/pin [keywords] — pin real market\n"
+        "/unpin [TICKER]\n"
+        "/watching — simple status on pins\n"
+        "/clearwatch — clear all pins\n"
         "/focus [topic]\n"
         "/alerts all|watchlist|focus\n"
         "/signal TICKER under 25\n"
@@ -988,21 +1033,15 @@ async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("No matches. Try a shorter keyword.")
         return
     lines = [f"🕊️ *Results for:* {query}\n"]
-    for m in results[:6]:
+    for m in results[:4]:
         ticker = m.get("ticker")
         title = m.get("title") or m.get("yes_sub_title") or ticker
         price = get_market_price(m)
-        nice = clean_title(title, 55)
-        price_str = f"{price:.0%}" if price is not None else "N/A"
-        rec = "—"
-        if price is not None:
-            if price <= 0.25:
-                rec = f"Good Entry — under {int(price*100)+3}%"
-            elif price >= 0.60:
-                rec = "Skip — high"
-            else:
-                rec = "Neutral"
-        lines.append(f"*{nice}*\nPrice: *{price_str}*\n→ *{rec}*\nPin: /pin {ticker}\n`{short_ticker(ticker)}`\n")
+        moves = get_moves(ticker, price) if price else {}
+        reviews = get_review_scores(title)
+        book_note = get_orderbook_note(ticker)
+        detail = detailed_recommendation(ticker, title, price, moves, reviews, "flat", book_note)
+        lines.append(detail + f"\nPin: /pin {ticker}\n")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
@@ -1026,7 +1065,7 @@ async def ideas(update: Update, context: ContextTypes.DEFAULT_TYPE):
         score = v * 8
         if 0.05 < price < 0.40:
             score += 12
-        rec = extract_specific_action(title, ticker, price)
+        rec = simple_recommendation(title, price)
         ideas_list.append((score, title, ticker, price, rec, v))
     ideas_list.sort(reverse=True)
     top = ideas_list[:5]
@@ -1110,51 +1149,37 @@ async def pin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     ensure_user(cid)
     if not context.args:
-        await update.message.reply_text("Usage: /pin TICKER or /pin mark ruffalo")
+        await update.message.reply_text("Usage: /pin mark ruffalo doomsday")
         return
 
     raw = " ".join(context.args).strip()
-    if " " not in raw and (raw.isupper() or raw.upper().startswith("KX") or len(raw) > 8):
-        ticker = raw.upper()
-        users[cid]["watchlist"].add(ticker)
-        save_state()
-        nice = ticker_titles.get(ticker, ticker)
-        await update.message.reply_text(f"📍 Pinned *{nice}*\n`{short_ticker(ticker)}`", parse_mode="Markdown")
-        return
-
     await update.message.reply_text(f"Looking for: *{raw}*...", parse_mode="Markdown")
     results = search_markets(raw, limit=5)
     if not results:
-        await update.message.reply_text("No matching open markets. Try a shorter keyword or /search first.")
-        return
-
-    if len(results) == 1:
-        m = results[0]
-        ticker = m.get("ticker")
-        title = m.get("title") or m.get("yes_sub_title") or ticker
-        users[cid]["watchlist"].add(ticker)
-        ticker_titles[ticker] = clean_title(title)
-        save_state()
-        await update.message.reply_text(
-            f"📍 Pinned *{clean_title(title)}*\n`{short_ticker(ticker)}`",
-            parse_mode="Markdown"
-        )
+        await update.message.reply_text("No matching open markets. Nothing was pinned.")
         return
 
     m = results[0]
     ticker = m.get("ticker")
     title = m.get("title") or m.get("yes_sub_title") or ticker
+    price = get_market_price(m)
     users[cid]["watchlist"].add(ticker)
     ticker_titles[ticker] = clean_title(title)
     save_state()
 
-    lines = [f"📍 Pinned best match:\n*{clean_title(title)}*\n`{short_ticker(ticker)}`\n"]
+    simple = simple_recommendation(title, price)
+    lines = [
+        f"📍 Pinned *{clean_title(title)}*",
+        f"Price: *{price:.0%}*" if price else "Price: N/A",
+        f"→ *{simple}*",
+        f"`{short_ticker(ticker)}`"
+    ]
     if len(results) > 1:
         lines.append("\nOther matches:")
-        for other in results[1:4]:
+        for other in results[1:3]:
             ot = other.get("ticker")
             otitle = other.get("title") or other.get("yes_sub_title") or ot
-            lines.append(f"• {clean_title(otitle, 42)}\n  /pin {ot}")
+            lines.append(f"• {clean_title(otitle, 40)}\n  /pin {ot}")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
@@ -1172,6 +1197,16 @@ async def unpin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"Unpinned `{short_ticker(ticker)}`", parse_mode="Markdown")
 
 
+async def clearwatch_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cid = str(update.effective_chat.id)
+    if not is_allowed(cid):
+        return
+    ensure_user(cid)
+    users[cid]["watchlist"] = set()
+    save_state()
+    await update.message.reply_text("📍 Watchlist cleared.")
+
+
 async def watching_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
     if not is_allowed(cid):
@@ -1180,20 +1215,25 @@ async def watching_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     wl = users[cid].get("watchlist", set())
     signals = users[cid].get("signals", {})
     if not wl and not signals:
-        await update.message.reply_text("Nothing pinned yet.")
+        await update.message.reply_text("Nothing pinned yet. Use /pin [keywords].")
         return
     lines = []
     if wl:
         lines.append("📍 *Watchlist*\n")
         for t in sorted(wl):
             nice = ticker_titles.get(t, t)
-            lines.append(f"• *{nice}*\n  `{short_ticker(t)}`")
+            market = market_pool.get(t)
+            price = get_market_price(market) if market else None
+            simple = simple_recommendation(nice, price)
+            price_str = f"{price:.0%}" if price else "N/A"
+            lines.append(f"• *{nice}*\n  Price: *{price_str}*\n  → *{simple}*\n  `{short_ticker(t)}`")
         lines.append("")
     if signals:
         lines.append("📌 *Signals*\n")
         for t, p in signals.items():
             nice = ticker_titles.get(t, t)
             lines.append(f"• *{nice}* — under {int(p*100)}%\n  `{short_ticker(t)}`")
+    lines.append("\n`/clearwatch` to clear all pins")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
@@ -1348,6 +1388,7 @@ def main():
     app.add_handler(CommandHandler("pin", pin_cmd))
     app.add_handler(CommandHandler("unpin", unpin_cmd))
     app.add_handler(CommandHandler("watching", watching_cmd))
+    app.add_handler(CommandHandler("clearwatch", clearwatch_cmd))
     app.add_handler(CommandHandler("alerts", alerts_cmd))
     app.add_handler(CommandHandler("signal", signal_cmd))
     app.add_handler(CommandHandler("vote", vote_cmd))
@@ -1361,7 +1402,7 @@ def main():
     job_queue = app.job_queue
     job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=20)
 
-    logger.info("Culture Bot v3.2 started")
+    logger.info("Culture Bot v3.3 started")
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     app.run_polling()
