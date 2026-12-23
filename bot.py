@@ -1,9 +1,9 @@
 """
-Kalshi Culture Bot - Fixed Version
-Uses built-in JobQueue (no APScheduler) to avoid event loop errors on Render
+Kalshi Culture Bot - Fixed for Render (Event Loop Fix)
 """
 
 import os
+import asyncio
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Tuple, Set
@@ -459,11 +459,15 @@ def main():
     app.add_handler(CommandHandler("good", good))
     app.add_handler(CommandHandler("bad", bad))
 
-    # Use built-in JobQueue (this fixes the event loop error)
     job_queue = app.job_queue
     job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=10)
 
     logger.info("Culture Bot started")
+
+    # Fix for Render event loop error
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
     app.run_polling()
 
 
