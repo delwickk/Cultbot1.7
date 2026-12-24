@@ -1,6 +1,6 @@
 """
-Kalshi Culture Bot v4.5
-Fixed links + broader search + /test command
+Kalshi Culture Bot v4.6
+Fixed discovery + broader search + debug test + time estimates
 """
 
 import os
@@ -55,6 +55,7 @@ alerts_today = 0
 last_alert_day = None
 MAX_POOL = 80
 UPGRADE_GOAL = 50
+last_discovery_error = ""
 
 logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -157,7 +158,9 @@ def kalshi_get(path, params=None, timeout=20):
             r = requests.get(f"{base}{path}", params=params, timeout=timeout)
             if r.status_code == 200:
                 return r
-        except Exception:
+            logger.warning(f"API {r.status_code} on {path}")
+        except Exception as e:
+            logger.warning(f"API error on {path}: {e}")
             continue
     return None
 
@@ -193,7 +196,6 @@ def get_market_price(market) -> Optional[float]:
 
 
 def build_kalshi_url(market: dict) -> str:
-    """Build a working Kalshi link. Prefer series, then event, never homepage."""
     series = market.get("_series") or market.get("series_ticker") or ""
     event = market.get("event_ticker") or ""
     ticker = market.get("ticker") or ""
@@ -202,7 +204,6 @@ def build_kalshi_url(market: dict) -> str:
     if event:
         return f"https://kalshi.com/markets/{event.lower()}"
     if ticker:
-        # Extract series from ticker (usually first segment)
         parts = ticker.split("-")
         if parts:
             return f"https://kalshi.com/markets/{parts[0].lower()}"
@@ -251,32 +252,48 @@ def format_action(pick_type: str, price: float, emoji: str) -> str:
 
 
 def get_entertainment_markets(target=15):
-    global discovery_offset
+    global discovery_offset, last_discovery_error
     markets = []
+    errors = []
     try:
         resp = kalshi_get("/series", params={"category": "Entertainment"}, timeout=25)
         if not resp:
+            last_discovery_error = "Series call failed"
             return []
         series_list = resp.json().get("series", [])
         media = [s for s in series_list if is_media_series(s)]
         total = len(media)
         if not total:
+            last_discovery_error = "No media series matched"
             return []
         start = discovery_offset % total
-        for s in media[start:start+50]:
+        checked = 0
+        for s in media[start:start+100]:
             if len(markets) >= target:
                 break
+            checked += 1
             st = s.get("ticker")
             if not st:
                 continue
-            mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 3}, timeout=6)
+            mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 5}, timeout=8)
             if mr:
-                for m in mr.json().get("markets", []):
+                found = mr.json().get("markets", [])
+                for m in found:
                     m["_series"] = st
                     markets.append(m)
-        discovery_offset = (discovery_offset + 25) % max(total, 1)
+            else:
+                errors.append(st)
+        discovery_offset = (discovery_offset + 50) % max(total, 1)
+        if not markets and errors:
+            last_discovery_error = f"Checked {checked} series, {len(errors)} failed"
+        elif not markets:
+            last_discovery_error = f"Checked {checked} series, none had open markets"
+        else:
+            last_discovery_error = ""
+        logger.info(f"Discovery: {len(markets)} markets from {checked} series")
         return markets[:target]
     except Exception as e:
+        last_discovery_error = str(e)
         logger.error(f"Discovery error: {e}")
         return []
 
@@ -295,7 +312,7 @@ def update_pool(markets):
 
 
 def search_markets(query: str, limit=8):
-    """Search all series, not just Entertainment. Broader match."""
+    """Search market titles directly across series."""
     results = []
     words = [w.lower() for w in query.split() if len(w) > 1]
     if not words:
@@ -305,23 +322,22 @@ def search_markets(query: str, limit=8):
         if not resp:
             return results
         series_list = resp.json().get("series", [])
-        # Prioritize series that match the query
-        matching = []
-        other = []
+        matching_series = []
+        other_series = []
         for s in series_list:
             text = f"{s.get('title','')} {s.get('ticker','')}".lower()
             if any(w in text for w in words):
-                matching.append(s)
+                matching_series.append(s)
             else:
-                other.append(s)
-        candidates = matching + other[:100]
-        for s in candidates[:80]:
+                other_series.append(s)
+        to_check = matching_series[:30] + other_series[:40]
+        for s in to_check:
             if len(results) >= limit:
                 break
             st = s.get("ticker")
             if not st:
                 continue
-            mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 5}, timeout=5)
+            mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 10}, timeout=6)
             if mr:
                 for m in mr.json().get("markets", []):
                     text = f"{m.get('title','')} {m.get('ticker','')} {m.get('yes_sub_title','')}".lower()
@@ -333,7 +349,7 @@ def search_markets(query: str, limit=8):
                             break
             if len(results) >= limit:
                 break
-            mr2 = kalshi_get("/markets", params={"series_ticker": st, "status": "settled", "limit": 3}, timeout=5)
+            mr2 = kalshi_get("/markets", params={"series_ticker": st, "status": "settled", "limit": 5}, timeout=5)
             if mr2:
                 for m in mr2.json().get("markets", []):
                     text = f"{m.get('title','')} {m.get('ticker','')}".lower()
@@ -343,6 +359,7 @@ def search_markets(query: str, limit=8):
                         results.append(m)
                         if len(results) >= limit:
                             break
+        logger.info(f"Search '{query}': {len(results)} results")
     except Exception as e:
         logger.error(f"Search error: {e}")
     return results
@@ -457,7 +474,9 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
             last_alert_day = now.date()
 
         if len(market_pool) < 5:
-            update_pool(get_entertainment_markets(20))
+            new_markets = get_entertainment_markets(20)
+            update_pool(new_markets)
+            logger.info(f"Pool after discovery: {len(market_pool)}")
 
         candidates = []
         for m in list(market_pool.values())[:25]:
@@ -564,12 +583,14 @@ async def send_picks(chat_id, context):
     markets = list(market_pool.values())[:12]
     if not markets:
         await context.bot.send_message(chat_id, "🍃 Fresh Picks\n\nSearching... (~10 sec)")
-        update_pool(get_entertainment_markets())
+        new_markets = get_entertainment_markets()
+        update_pool(new_markets)
         markets = list(market_pool.values())[:12]
         if not markets:
+            err = last_discovery_error or "No open markets found"
             await context.bot.send_message(
                 chat_id,
-                "Still loading.\nTap Refresh in about a minute.",
+                f"Still loading.\n{err}\nTap Refresh in a minute.",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔁 Refresh", callback_data="refresh:picks")]]),
             )
             return
@@ -678,12 +699,13 @@ async def log_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status = "READY FOR UPGRADE" if n >= UPGRADE_GOAL else "Collecting"
     text = (
         f"PERFORMANCE LOG\n"
-        f"Version: 4.5\n\n"
+        f"Version: 4.6\n\n"
         f"Closed: {n}/{UPGRADE_GOAL}\n"
         f"Status: {status}\n"
         f"Win rate: {rate}%\n"
         f"Alerts today: {alerts_today}\n"
-        f"Pool: {len(market_pool)}"
+        f"Pool: {len(market_pool)}\n"
+        f"Last error: {last_discovery_error or 'none'}"
     )
     await update.message.reply_text(text)
 
@@ -699,33 +721,45 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin fast test: API, pool, search, sample link."""
     cid = str(update.effective_chat.id)
     if not is_admin(cid):
         return
     await update.message.reply_text("Running tests...")
     lines = ["🔧 Test Results\n"]
-    # API
-    r = kalshi_get("/series", params={"category": "Entertainment"}, timeout=10)
+    r = kalshi_get("/series", params={"category": "Entertainment"}, timeout=15)
     if r:
-        series_count = len(r.json().get("series", []))
-        lines.append(f"✅ API: OK ({series_count} entertainment series)")
+        series_list = r.json().get("series", [])
+        lines.append(f"✅ API: OK ({len(series_list)} entertainment series)")
+        tested = 0
+        found_markets = 0
+        sample_title = ""
+        for s in series_list[:5]:
+            st = s.get("ticker")
+            if not st:
+                continue
+            mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 3}, timeout=8)
+            tested += 1
+            if mr:
+                mkts = mr.json().get("markets", [])
+                if mkts:
+                    found_markets += len(mkts)
+                    if not sample_title:
+                        sample_title = mkts[0].get("title", "")[:40]
+        lines.append(f"Direct: tested {tested} series, found {found_markets} open markets")
+        if sample_title:
+            lines.append(f"Sample: {sample_title}")
+        if found_markets == 0:
+            lines.append("⚠️ No open markets in first 5 series")
     else:
         lines.append("❌ API: Failed")
-    # Pool
-    lines.append(f"Pool: {len(market_pool)} markets")
-    # Sample link
-    if market_pool:
-        sample = list(market_pool.values())[0]
-        url = build_kalshi_url(sample)
-        title = clean_title(sample.get("title") or sample.get("ticker"))
-        lines.append(f"\nSample link:\n{title}\n{url}")
-    # Search test
-    results = search_markets("movie", limit=2)
+    lines.append(f"\nPool: {len(market_pool)} markets")
+    if last_discovery_error:
+        lines.append(f"Last discovery: {last_discovery_error}")
+    results = search_markets("oscar", limit=2)
     if results:
-        lines.append(f"\n✅ Search: Found {len(results)} for 'movie'")
+        lines.append(f"\n✅ Search 'oscar': {len(results)} results")
     else:
-        lines.append("\n⚠️ Search: No results for 'movie'")
+        lines.append("\n⚠️ Search 'oscar': no results")
     await update.message.reply_text("\n".join(lines))
 
 
@@ -776,13 +810,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text("Cancelled")
 
     elif data == "menu:picks":
+        await context.bot.send_message(cid, "🍃 Fresh Picks\n\nSearching... (~10 sec)")
         await send_picks(cid, context)
     elif data == "menu:watch":
         await send_watchlist(cid, context)
     elif data == "menu:settings":
         await context.bot.send_message(cid, "🔔 Alert settings", reply_markup=settings_keyboard(users[cid]))
     elif data == "menu:search":
-        await query.message.reply_text("Send what you’re looking for.\nExample: harry potter")
+        await query.message.reply_text("Send what you’re looking for.\nExample: harry potter\n(~5-10 sec)")
 
     elif data.startswith("set:"):
         _, kind, val = data.split(":")
@@ -794,11 +829,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             users[cid]["price_filter"] = val
         save_state()
         await query.edit_message_reply_markup(reply_markup=settings_keyboard(users[cid]))
+        await query.message.reply_text("Filter updated. Refresh picks to apply (~10 sec).")
 
     elif data == "help:about":
         await query.message.reply_text("📖 Scans entertainment markets, sends picks with targets, lets you pin and follow. Uses public data. Not financial advice.")
 
     elif data == "refresh:picks":
+        await context.bot.send_message(cid, "🍃 Refreshing... (~10 sec)")
         await send_picks(cid, context)
 
 
@@ -859,7 +896,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
 
     app.job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=20)
-    logger.info("Culture Bot v4.5 started")
+    logger.info("Culture Bot v4.6 started")
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     app.run_polling(drop_pending_updates=True)
