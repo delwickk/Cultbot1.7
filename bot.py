@@ -437,6 +437,8 @@ def get_entertainment_markets(target=15):
     try:
         resp = kalshi_get("/series", params={"category": "Entertainment"}, timeout=25)
         if not resp:
+            resp = kalshi_get("/series", timeout=25)
+        if not resp:
             last_discovery_error = "Series call failed"
             return []
         series_list = resp.json().get("series", [])
@@ -653,7 +655,7 @@ def menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🍃 Fresh Picks", callback_data="menu:picks"),
          InlineKeyboardButton("🔍 Search", callback_data="menu:search")],
-        [InlineKeyboardButton("🍿 Watchlist", callback_data="menu:watch"),
+        [InlineKeyboardButton("❓ Help", callback_data="menu:help"),
          InlineKeyboardButton("⚙️ Settings", callback_data="menu:settings")],
     ])
 
@@ -886,8 +888,8 @@ async def send_picks(chat_id, context, edit_message=None):
         try:
             await edit_message.edit_text(text, reply_markup=kb)
             return
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning(f"Edit failed, sending new: {e}")
     await context.bot.send_message(chat_id, text, reply_markup=kb)
 
 
@@ -1237,6 +1239,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_picks(cid, context)
     elif data == "menu:watch":
         await send_watchlist(cid, context)
+    elif data == "menu:help":
+        await help_cmd(update, context)
     elif data == "menu:settings":
         await context.bot.send_message(cid, "🔔 Alert settings", reply_markup=settings_keyboard(users[cid]))
     elif data == "menu:search":
