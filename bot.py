@@ -1,6 +1,6 @@
 """
-Kalshi Culture Bot v4.4
-Fixed links + searching state + search time
+Kalshi Culture Bot v4.5
+Fixed links + broader search + /test command
 """
 
 import os
@@ -192,12 +192,20 @@ def get_market_price(market) -> Optional[float]:
         return None
 
 
-def build_kalshi_url(series: str, ticker: str) -> str:
-    """Land on the series page so the user sees the actual markets."""
+def build_kalshi_url(market: dict) -> str:
+    """Build a working Kalshi link. Prefer series, then event, never homepage."""
+    series = market.get("_series") or market.get("series_ticker") or ""
+    event = market.get("event_ticker") or ""
+    ticker = market.get("ticker") or ""
     if series:
         return f"https://kalshi.com/markets/{series.lower()}"
+    if event:
+        return f"https://kalshi.com/markets/{event.lower()}"
     if ticker:
-        return f"https://kalshi.com/markets/{ticker.lower()}"
+        # Extract series from ticker (usually first segment)
+        parts = ticker.split("-")
+        if parts:
+            return f"https://kalshi.com/markets/{parts[0].lower()}"
     return "https://kalshi.com"
 
 
@@ -242,15 +250,6 @@ def format_action(pick_type: str, price: float, emoji: str) -> str:
     return f"🔐 Short hold — enter under {pct+3}%, target {min(90, pct+15)}–{min(95, pct+25)}%"
 
 
-def fallback_action(price: float) -> Tuple[str, str]:
-    pct = int(price * 100)
-    if price >= 0.55:
-        return f"Skip — high ({pct}%)", "Weak"
-    if price <= 0.22:
-        return f"🔐 Long hold — enter under {pct+3}%, target 70%+", "Weak"
-    return f"🔐 Short hold — enter under {pct+3}%, target {min(90, pct+12)}–{min(95, pct+22)}%", "Weak"
-
-
 def get_entertainment_markets(target=15):
     global discovery_offset
     markets = []
@@ -264,7 +263,7 @@ def get_entertainment_markets(target=15):
         if not total:
             return []
         start = discovery_offset % total
-        for s in media[start:start+60]:
+        for s in media[start:start+50]:
             if len(markets) >= target:
                 break
             st = s.get("ticker")
@@ -272,8 +271,10 @@ def get_entertainment_markets(target=15):
                 continue
             mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 3}, timeout=6)
             if mr:
-                markets.extend(mr.json().get("markets", []))
-        discovery_offset = (discovery_offset + 30) % max(total, 1)
+                for m in mr.json().get("markets", []):
+                    m["_series"] = st
+                    markets.append(m)
+        discovery_offset = (discovery_offset + 25) % max(total, 1)
         return markets[:target]
     except Exception as e:
         logger.error(f"Discovery error: {e}")
@@ -284,7 +285,8 @@ def update_pool(markets):
     for m in markets:
         t = m.get("ticker")
         if t:
-            m["_series"] = m.get("series_ticker")
+            if "_series" not in m:
+                m["_series"] = m.get("series_ticker") or ""
             market_pool[t] = m
             ticker_titles[t] = clean_title(m.get("title") or m.get("yes_sub_title") or t)
     if len(market_pool) > MAX_POOL:
@@ -293,30 +295,36 @@ def update_pool(markets):
 
 
 def search_markets(query: str, limit=8):
+    """Search all series, not just Entertainment. Broader match."""
     results = []
-    words = [w.lower() for w in query.split() if len(w) > 2]
+    words = [w.lower() for w in query.split() if len(w) > 1]
     if not words:
         return results
     try:
-        resp = kalshi_get("/series", params={"category": "Entertainment"}, timeout=20)
+        resp = kalshi_get("/series", timeout=20)
         if not resp:
             return results
         series_list = resp.json().get("series", [])
-        candidates = []
+        # Prioritize series that match the query
+        matching = []
+        other = []
         for s in series_list:
             text = f"{s.get('title','')} {s.get('ticker','')}".lower()
-            if any(w in text for w in words) or is_media_series(s):
-                candidates.append(s)
-        for s in candidates[:120]:
+            if any(w in text for w in words):
+                matching.append(s)
+            else:
+                other.append(s)
+        candidates = matching + other[:100]
+        for s in candidates[:80]:
             if len(results) >= limit:
                 break
             st = s.get("ticker")
             if not st:
                 continue
-            mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 4}, timeout=5)
+            mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 5}, timeout=5)
             if mr:
                 for m in mr.json().get("markets", []):
-                    text = f"{m.get('title','')} {m.get('ticker','')}".lower()
+                    text = f"{m.get('title','')} {m.get('ticker','')} {m.get('yes_sub_title','')}".lower()
                     if any(w in text for w in words):
                         m["_closed"] = False
                         m["_series"] = st
@@ -394,16 +402,17 @@ def make_pick(ticker, title, price, moves, volume, is_new) -> dict:
     }
 
 
-def pin_keyboard(ticker: str, series: str = "") -> InlineKeyboardMarkup:
-    url = build_kalshi_url(series, ticker)
+def pin_keyboard(market: dict) -> InlineKeyboardMarkup:
+    ticker = market.get("ticker", "")
+    url = build_kalshi_url(market)
     return InlineKeyboardMarkup([[
         InlineKeyboardButton("📍+ WATCHLIST", callback_data=f"pin:{ticker}"),
         InlineKeyboardButton("🔗", url=url),
     ]])
 
 
-def watchlist_keyboard(ticker: str, series: str, has_custom: bool) -> InlineKeyboardMarkup:
-    url = build_kalshi_url(series, ticker)
+def watchlist_keyboard(ticker: str, market: dict, has_custom: bool) -> InlineKeyboardMarkup:
+    url = build_kalshi_url(market)
     switch = InlineKeyboardButton("Bot’s", callback_data=f"bot:{ticker}") if has_custom else InlineKeyboardButton("Custom", callback_data=f"custom:{ticker}")
     return InlineKeyboardMarkup([[
         switch,
@@ -474,6 +483,7 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
             price_history[ticker] = [(t, p) for t, p in price_history[ticker] if now - t < timedelta(hours=12)]
 
             pick = make_pick(ticker, title, price, moves, volume, is_new)
+            pick["market"] = m
             candidates.append(pick)
 
         candidates.sort(key=lambda x: -x["score"])
@@ -487,21 +497,20 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
             header = get_header_emoji()
             for pick in to_send:
                 msg = (
-                    f"{header} *BUY ALERT* {header}\n\n"
-                    f"*{clean_title(pick['title'])}*\n\n"
-                    f"Current: *{pick['price']:.0%}*\n"
+                    f"{header} BUY ALERT {header}\n\n"
+                    f"{clean_title(pick['title'])}\n\n"
+                    f"Current: {pick['price']:.0%}\n"
                     f"→ {pick['action']}\n"
-                    f"Strength: *{pick['strength']}*\n\n"
+                    f"Strength: {pick['strength']}\n\n"
                     f"Why: {' • '.join(pick['reasons'])}"
                 )
-                series = market_pool.get(pick["ticker"], {}).get("_series", "")
-                kb = pin_keyboard(pick["ticker"], series)
+                kb = pin_keyboard(pick.get("market", {}))
                 for cid in list(users.keys()):
                     try:
                         udata = users[cid]
                         if udata.get("alert_mode") == "watchlist" and pick["ticker"] not in udata.get("watchlist", set()):
                             continue
-                        await context.bot.send_message(cid, msg, parse_mode="Markdown", reply_markup=kb)
+                        await context.bot.send_message(cid, msg, reply_markup=kb)
                     except Exception:
                         pass
                 last_alert_time[pick["ticker"]] = now
@@ -513,7 +522,7 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
             learning_state["upgrade_notified"] = True
             save_state()
             try:
-                await context.bot.send_message(OWNER_CHAT_ID, "🎉 *READY FOR UPGRADE* 🎉\n\nClosed scored: 50/50\nSend /log for review.", parse_mode="Markdown")
+                await context.bot.send_message(OWNER_CHAT_ID, "🎉 READY FOR UPGRADE 🎉\n\nClosed scored: 50/50\nSend /log for review.")
             except Exception:
                 pass
     except Exception as e:
@@ -527,14 +536,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     ensure_user(cid)
     text = (
-        "🎬 *Welcome to Culture Bot!*\n\n"
+        "🎬 Welcome to Culture Bot!\n\n"
         "Tracks Kalshi entertainment markets.\n"
         "Sends clear picks with targets.\n\n"
         "Pin what you want.\n"
         "Search any market.\n\n"
-        "_Not financial advice._"
+        "Not financial advice."
     )
-    await update.message.reply_text(text, parse_mode="Markdown", reply_markup=menu_keyboard())
+    await update.message.reply_text(text, reply_markup=menu_keyboard())
 
 
 async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -554,18 +563,17 @@ async def picks_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def send_picks(chat_id, context):
     markets = list(market_pool.values())[:12]
     if not markets:
-        await context.bot.send_message(chat_id, "🍃 *Fresh Picks*\n\nSearching... (~10 sec)", parse_mode="Markdown")
+        await context.bot.send_message(chat_id, "🍃 Fresh Picks\n\nSearching... (~10 sec)")
         update_pool(get_entertainment_markets())
         markets = list(market_pool.values())[:12]
         if not markets:
             await context.bot.send_message(
                 chat_id,
                 "Still loading.\nTap Refresh in about a minute.",
-                parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔁 Refresh", callback_data="refresh:picks")]]),
             )
             return
-    lines = ["🍃 *Fresh Picks*\n"]
+    lines = ["🍃 Fresh Picks\n"]
     buttons = []
     count = 0
     for m in markets:
@@ -578,14 +586,13 @@ async def send_picks(chat_id, context):
             continue
         pick = make_pick(ticker, title, price, {"1h": None}, 0, False)
         count += 1
-        lines.append(f"*{count}. {title}*\nCurrent: *{price:.0%}*\n→ {pick['action']}\nStrength: {pick['strength']}\n")
-        series = m.get("_series", "")
+        lines.append(f"{count}. {title}\nCurrent: {price:.0%}\n→ {pick['action']}\nStrength: {pick['strength']}\n")
         buttons.append([
             InlineKeyboardButton("📍+ WATCHLIST", callback_data=f"pin:{ticker}"),
-            InlineKeyboardButton("🔗", url=build_kalshi_url(series, ticker)),
+            InlineKeyboardButton("🔗", url=build_kalshi_url(m)),
         ])
     buttons.append([InlineKeyboardButton("🔁 Refresh", callback_data="refresh:picks")])
-    await context.bot.send_message(chat_id, "\n".join(lines), parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(buttons))
+    await context.bot.send_message(chat_id, "\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
 
 
 async def watchlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -600,9 +607,9 @@ async def send_watchlist(chat_id: str, context):
     udata = users[chat_id]
     wl = udata.get("watchlist", set())
     if not wl:
-        await context.bot.send_message(chat_id, "🍿 *WATCHLIST*\n\nNo pins yet.", parse_mode="Markdown")
+        await context.bot.send_message(chat_id, "🍿 WATCHLIST\n\nNo pins yet.")
         return
-    await context.bot.send_message(chat_id, "🍿 *WATCHLIST*", parse_mode="Markdown")
+    await context.bot.send_message(chat_id, "🍿 WATCHLIST")
     for ticker in list(wl)[:6]:
         market = market_pool.get(ticker, {})
         title = ticker_titles.get(ticker, ticker)
@@ -610,16 +617,15 @@ async def send_watchlist(chat_id: str, context):
         entry = udata.get("pin_entries", {}).get(ticker, price)
         custom = udata.get("custom_targets", {}).get(ticker)
         has_custom = bool(custom)
-        series = market.get("_series", "")
         direction = ""
         if price and entry:
             direction = " 🔺" if price > entry else " 🔻" if price < entry else ""
         current_str = f"{price:.0%}{direction}" if price else "—"
         ent_str = f"{entry:.0%}" if entry else "—"
         action = f"target {custom.get('profit','?')}%" if custom else "bot target"
-        text = f"*{clean_title(title)}*\n\nCurrent: {current_str}\nEnt: {ent_str}\n→ {action}"
-        kb = watchlist_keyboard(ticker, series, has_custom)
-        await context.bot.send_message(chat_id, text, parse_mode="Markdown", reply_markup=kb)
+        text = f"{clean_title(title)}\n\nCurrent: {current_str}\nEnt: {ent_str}\n→ {action}"
+        kb = watchlist_keyboard(ticker, market, has_custom)
+        await context.bot.send_message(chat_id, text, reply_markup=kb)
     await context.bot.send_message(chat_id, "—", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("CLEAR", callback_data="clear:ask")]]))
 
 
@@ -628,7 +634,7 @@ async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(cid):
         return
     ensure_user(cid)
-    await update.message.reply_text("🔔 *Alert settings*", parse_mode="Markdown", reply_markup=settings_keyboard(users[cid]))
+    await update.message.reply_text("🔔 Alert settings", reply_markup=settings_keyboard(users[cid]))
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -637,29 +643,29 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("No access.")
         return
     text = (
-        "❓ *Help*\n\n"
-        "⚡ *Quick fixes*\n"
+        "❓ Help\n\n"
+        "⚡ Quick fixes\n"
         "• No picks? Tap Fresh Picks or /picks\n"
         "• Search empty? Try a shorter word\n"
         "• Pins old? Open Watchlist\n"
         "• Stuck? Message the admin\n\n"
-        "🏷️ *Labels*\n"
+        "🏷️ Labels\n"
         "• 🔐 Short hold — range target\n"
         "• 🔐 Long hold — higher target\n"
         "• 🔪 Scalp — exit + stop\n\n"
-        "📌 *Pins*\n"
+        "📌 Pins\n"
         "Pin to follow. Get updates at target or stop.\n\n"
         "⚠️ Not financial advice."
     )
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("📖 How it works", callback_data="help:about")]])
-    await update.message.reply_text(text, parse_mode="Markdown", reply_markup=kb)
+    await update.message.reply_text(text, reply_markup=kb)
 
 
 async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
     if not is_allowed(cid):
         return
-    await update.message.reply_text("/start /menu /picks /settings /help /list")
+    await update.message.reply_text("/start /menu /picks /settings /help /list /test")
 
 
 async def log_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -672,14 +678,14 @@ async def log_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status = "READY FOR UPGRADE" if n >= UPGRADE_GOAL else "Collecting"
     text = (
         f"PERFORMANCE LOG\n"
-        f"Version: 4.4\n\n"
+        f"Version: 4.5\n\n"
         f"Closed: {n}/{UPGRADE_GOAL}\n"
         f"Status: {status}\n"
         f"Win rate: {rate}%\n"
         f"Alerts today: {alerts_today}\n"
         f"Pool: {len(market_pool)}"
     )
-    await update.message.reply_text(f"```\n{text}\n```", parse_mode="Markdown")
+    await update.message.reply_text(text)
 
 
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -688,8 +694,39 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     n = len(scored_alerts)
     extra = "\n🎉 Ready — send /log" if n >= UPGRADE_GOAL else ""
-    text = f"💰 *Stats*\n\nClosed: {n}/{UPGRADE_GOAL}{extra}\nPool: {len(market_pool)}\nToday: {alerts_today}"
-    await update.message.reply_text(text, parse_mode="Markdown")
+    text = f"💰 Stats\n\nClosed: {n}/{UPGRADE_GOAL}{extra}\nPool: {len(market_pool)}\nToday: {alerts_today}"
+    await update.message.reply_text(text)
+
+
+async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin fast test: API, pool, search, sample link."""
+    cid = str(update.effective_chat.id)
+    if not is_admin(cid):
+        return
+    await update.message.reply_text("Running tests...")
+    lines = ["🔧 Test Results\n"]
+    # API
+    r = kalshi_get("/series", params={"category": "Entertainment"}, timeout=10)
+    if r:
+        series_count = len(r.json().get("series", []))
+        lines.append(f"✅ API: OK ({series_count} entertainment series)")
+    else:
+        lines.append("❌ API: Failed")
+    # Pool
+    lines.append(f"Pool: {len(market_pool)} markets")
+    # Sample link
+    if market_pool:
+        sample = list(market_pool.values())[0]
+        url = build_kalshi_url(sample)
+        title = clean_title(sample.get("title") or sample.get("ticker"))
+        lines.append(f"\nSample link:\n{title}\n{url}")
+    # Search test
+    results = search_markets("movie", limit=2)
+    if results:
+        lines.append(f"\n✅ Search: Found {len(results)} for 'movie'")
+    else:
+        lines.append("\n⚠️ Search: No results for 'movie'")
+    await update.message.reply_text("\n".join(lines))
 
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -743,7 +780,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "menu:watch":
         await send_watchlist(cid, context)
     elif data == "menu:settings":
-        await context.bot.send_message(cid, "🔔 *Alert settings*", parse_mode="Markdown", reply_markup=settings_keyboard(users[cid]))
+        await context.bot.send_message(cid, "🔔 Alert settings", reply_markup=settings_keyboard(users[cid]))
     elif data == "menu:search":
         await query.message.reply_text("Send what you’re looking for.\nExample: harry potter")
 
@@ -773,33 +810,32 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text.lower().startswith("profit") or text.lower().startswith("stop"):
         await update.message.reply_text("Use Custom on a pin in the watchlist.")
         return
-    await update.message.reply_text(f"🔍 Searching: *{text}*...\n(~5–10 sec)", parse_mode="Markdown")
+    await update.message.reply_text(f"🔍 Searching: {text}\n(~5-10 sec)")
     results = search_markets(text)
     if not results:
         await update.message.reply_text("No markets found. Try a shorter word.")
         return
-    lines = [f"*Results for* {text}\n"]
+    lines = [f"Results for {text}\n"]
     buttons = []
     for m in results[:4]:
         ticker = m.get("ticker")
         title = clean_title(m.get("title") or ticker)
         closed = m.get("_closed", False)
-        series = m.get("_series", "")
         if closed:
-            lines.append(f"• *{title}*\n  Previously closed\n")
-            buttons.append([InlineKeyboardButton("🔗", url=build_kalshi_url(series, ticker))])
+            lines.append(f"• {title}\n  Previously closed\n")
+            buttons.append([InlineKeyboardButton("🔗", url=build_kalshi_url(m))])
         else:
             price = get_market_price(m)
             if price:
                 pick = make_pick(ticker, title, price, {"1h": None}, 0, False)
-                lines.append(f"• *{title}*\n  Current: {price:.0%}\n  → {pick['action']}\n")
+                lines.append(f"• {title}\n  Current: {price:.0%}\n  → {pick['action']}\n")
             else:
-                lines.append(f"• *{title}*\n  No price\n")
+                lines.append(f"• {title}\n  No price\n")
             buttons.append([
                 InlineKeyboardButton("📍+ WATCHLIST", callback_data=f"pin:{ticker}"),
-                InlineKeyboardButton("🔗", url=build_kalshi_url(series, ticker)),
+                InlineKeyboardButton("🔗", url=build_kalshi_url(m)),
             ])
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(buttons))
+    await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
 
 
 def main():
@@ -818,11 +854,12 @@ def main():
     app.add_handler(CommandHandler("list", list_cmd))
     app.add_handler(CommandHandler("log", log_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("test", test_cmd))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
 
     app.job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=20)
-    logger.info("Culture Bot v4.4 started")
+    logger.info("Culture Bot v4.5 started")
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     app.run_polling(drop_pending_updates=True)
