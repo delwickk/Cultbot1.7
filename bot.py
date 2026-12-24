@@ -60,7 +60,22 @@ LAUNCH_GOAL = 30
 LAUNCH_HIT_RATE = 0.55
 last_discovery_error = ""
 
-logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
+import json as json_lib
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record):
+        log = {
+            "time": datetime.now(timezone.utc).isoformat(),
+            "level": record.levelname,
+            "msg": record.getMessage(),
+        }
+        if record.exc_info:
+            log["error"] = self.formatException(record.exc_info)
+        return json_lib.dumps(log)
+
+handler = logging.StreamHandler()
+handler.setFormatter(JsonFormatter())
+logging.basicConfig(handlers=[handler], level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
@@ -857,7 +872,7 @@ async def send_picks(chat_id, context, edit_message=None):
         count += 1
         lines.append(f"{count}. {title}\nCurrent: {price:.0%}\n→ {pick['action']}\nStrength: {pick['strength']}\n")
         buttons.append([
-            InlineKeyboardButton("📍+ WATCHLIST", callback_data=f"pin:{ticker}"),
+            InlineKeyboardButton("📍", callback_data=f"pin:{ticker}"),
             InlineKeyboardButton("🧮", callback_data=f"calc:{ticker}"),
             InlineKeyboardButton("🔗", url=build_kalshi_url(refreshed)),
         ])
@@ -999,6 +1014,33 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     extra = "\n🎉 Ready — send /log" if n >= UPGRADE_GOAL else ""
     text = f"Stats\n\nClosed: {n}/{UPGRADE_GOAL}{extra}\nPool: {len(market_pool)}\nToday: {alerts_today}"
     await update.message.reply_text(text)
+
+
+async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    try:
+        cid = str(update.effective_chat.id)
+        if not is_admin(cid):
+            return
+        n = len(scored_alerts)
+        wins = sum(1 for s in scored_alerts if s.get("result") == "WON")
+        rate = int((wins / n) * 100) if n else 0
+        text = (
+            f"🧪 TEST\n\n"
+            f"Pool: {len(market_pool)}\n"
+            f"Users: {len(users)}\n"
+            f"Alerts today: {alerts_today}\n"
+            f"Scored closed: {n}/{UPGRADE_GOAL}\n"
+            f"Win rate: {rate}%\n"
+            f"Strong threshold: {learning_state.get('strong_threshold', 55)}\n"
+            f"Discovery error: {last_discovery_error or 'none'}"
+        )
+        await update.message.reply_text(text)
+    except Exception as e:
+        logger.error(f"test_cmd failed: {e}")
+        try:
+            await update.message.reply_text("Test failed. Try again in a minute.")
+        except Exception:
+            pass
 
 
 async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
