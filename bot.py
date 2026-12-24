@@ -10,6 +10,7 @@ import logging
 import re
 import random
 import math
+import time
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Tuple, Set, Optional
 from pathlib import Path
@@ -435,11 +436,16 @@ def get_entertainment_markets(target=15):
     markets = []
     errors = []
     try:
-        resp = kalshi_get("/series", params={"category": "Entertainment"}, timeout=25)
+        resp = None
+        for attempt in range(3):
+            resp = kalshi_get("/series", params={"category": "Entertainment"}, timeout=25)
+            if resp:
+                break
+            time.sleep(1 + attempt)
         if not resp:
             resp = kalshi_get("/series", timeout=25)
         if not resp:
-            last_discovery_error = "Series call failed"
+            last_discovery_error = "Series call failed after retries"
             return []
         series_list = resp.json().get("series", [])
         media = [s for s in series_list if is_media_series(s)]
@@ -456,7 +462,12 @@ def get_entertainment_markets(target=15):
             st = s.get("ticker")
             if not st:
                 continue
-            mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 5}, timeout=8)
+            mr = None
+            for attempt in range(2):
+                mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 5}, timeout=8)
+                if mr:
+                    break
+                time.sleep(0.5)
             if mr:
                 found = mr.json().get("markets", [])
                 for m in found:
@@ -1051,7 +1062,10 @@ async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     ensure_user(cid)
     if not market_pool:
-        await update.message.reply_text("No markets in pool yet. Try again in a minute.")
+        new_markets = get_entertainment_markets()
+        update_pool(new_markets)
+    if not market_pool:
+        await update.message.reply_text("No markets in pool yet. Scanner may still be loading. Try /picks first.")
         return
     best = None
     best_score = -1
@@ -1077,11 +1091,10 @@ async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Why: {' • '.join(best['reasons'])}"
     )
     kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("📍+ WATCHLIST", callback_data=f"pin:{best['ticker']}"),
+        InlineKeyboardButton("📍", callback_data=f"pin:{best['ticker']}"),
         InlineKeyboardButton("🧮", callback_data=f"calc:{best['ticker']}"),
         InlineKeyboardButton("🔗", url=build_kalshi_url(best.get("market", {}))),
     ]])
-    # Edit previous top message if we have one, otherwise send new
     last_id = users[cid].get("last_top_msg_id")
     if last_id:
         try:
@@ -1094,6 +1107,9 @@ async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         except Exception:
             pass
+    msg = await update.message.reply_text(text, reply_markup=kb)
+    users[cid]["last_top_msg_id"] = msg.message_id
+    save_state()
     msg = await update.message.reply_text(text, reply_markup=kb)
     users[cid]["last_top_msg_id"] = msg.message_id
     save_state()
