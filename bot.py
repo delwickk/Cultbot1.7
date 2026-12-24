@@ -179,15 +179,21 @@ def get_header_emoji():
 
 
 def kalshi_get(path, params=None, timeout=20):
+    last_err = None
     for base in (KALSHI_BASE, KALSHI_BASE_FALLBACK):
         try:
             r = requests.get(f"{base}{path}", params=params, timeout=timeout)
             if r.status_code == 200:
                 return r
+            last_err = f"{r.status_code}"
             logger.warning(f"API {r.status_code} on {path}")
+        except requests.Timeout:
+            last_err = "timeout"
+            logger.warning(f"API timeout on {path}")
         except Exception as e:
+            last_err = str(e)
             logger.warning(f"API error on {path}: {e}")
-            continue
+    logger.warning(f"API failed on {path}: {last_err}")
     return None
 
 
@@ -243,24 +249,18 @@ def refresh_market(ticker: str) -> Optional[dict]:
 
 
 def build_kalshi_url(market: dict) -> str:
-    series = (market.get("_series") or market.get("series_ticker") or "").strip()
-    event = (market.get("event_ticker") or "").strip()
-    ticker = (market.get("ticker") or "").strip()
-    if series:
-        clean = re.sub(r'[^a-zA-Z0-9\-]', '', series).lower()
-        if clean:
-            return f"https://kalshi.com/markets/{clean}"
-    if event:
-        clean = re.sub(r'[^a-zA-Z0-9\-]', '', event).lower()
-        if clean:
-            return f"https://kalshi.com/markets/{clean}"
-    if ticker:
-        parts = [p for p in ticker.split("-") if p]
-        if parts:
-            clean = re.sub(r'[^a-zA-Z0-9\-]', '', parts[0]).lower()
+    try:
+        title = (market.get("title") or market.get("yes_sub_title") or "").strip()
+        ticker = (market.get("ticker") or "").strip()
+        query = title or ticker
+        if query:
+            clean = re.sub(r'[^a-zA-Z0-9\s]', ' ', query)
+            clean = re.sub(r'\s+', ' ', clean).strip()[:80]
             if clean:
-                return f"https://kalshi.com/markets/{clean}"
-    return "https://kalshi.com"
+                return f"https://kalshi.com/search?q={requests.utils.quote(clean)}"
+    except Exception as e:
+        logger.warning(f"URL build failed: {e}")
+    return "https://kalshi.com/category/entertainment"
 
 
 def detect_category(title: str, ticker: str) -> str:
@@ -317,15 +317,17 @@ def simple_sentiment(text: str) -> float:
         return 0.0
     return (pos - neg) / (pos + neg)
 
-
 def get_pick_type(price: float, move_1h: Optional[float], is_strong: bool, spread: float = 1.0, vol_ratio: float = 1.0) -> Tuple[str, str]:
     move = abs(move_1h or 0)
+    # Big scalp: real move + tight spread + volume, or strong move with imbalance proxy
     if move >= 6 and spread <= 0.03 and vol_ratio >= 1.5:
         return "scalp", "🔪"
     if move >= 8 and vol_ratio >= 1.2:
         return "scalp", "🔪"
+    # Small scalp
     if move >= 3 and spread <= 0.04:
         return "scalp", "🥄"
+    # Long hold: quiet low price
     if is_strong and price <= 0.22 and move < 4:
         return "long_hold", "🔐"
     if price <= 0.22 and move < 3:
@@ -681,30 +683,36 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
             logger.info(f"Pool after discovery: {len(market_pool)}")
 
         candidates = []
-        for ticker, m in list(market_pool.items()):
-            price = get_market_price(m)
-            if price is None:
-                continue
+        for m in list(market_pool.values())[:25]:
+            ticker = m.get("ticker")
             title = get_display_title(m)
-            hist = price_history.get(ticker, [])
-            hist.append((now, price))
-            hist = hist[-100:]
-            price_history[ticker] = hist
-            moves = {}
-            for label, mins in [("1h", 60), ("4h", 240)]:
-                old = next((p for t, p in reversed(hist) if (now - t).total_seconds() >= mins * 60), None)
-                if old:
-                    moves[label] = (price - old) / old * 100
-            is_new = ticker not in seen_tickers
-            seen_tickers.add(ticker)
-            last = last_alert_time.get(ticker)
-            if last and (now - last).total_seconds() < 40 * 60:
+            price = get_market_price(m)
+            if not ticker or price is None:
                 continue
-            volume = float(m.get("volume", 0) or 0)
+            volume = float(m.get("volume_fp") or m.get("volume") or 0)
             bid = float(m.get("yes_bid_dollars") or m.get("yes_bid") or 0)
             ask = float(m.get("yes_ask_dollars") or m.get("yes_ask") or 0)
             spread = abs(ask - bid) if bid and ask else 0.05
-            vol_ratio = max(1.0, volume / 50) if volume else 1.0
+            is_new = ticker not in seen_tickers
+            seen_tickers.add(ticker)
+
+            if ticker in last_alert_time and now - last_alert_time[ticker] < timedelta(minutes=40):
+                continue
+
+            moves = {"1h": None}
+            hist = price_history.get(ticker, [])
+            if hist:
+                old = hist[0][1]
+                if old > 0:
+                    moves["1h"] = ((price - old) / old) * 100
+            price_history.setdefault(ticker, []).append((now, price))
+            price_history[ticker] = [(t, p) for t, p in price_history[ticker] if now - t < timedelta(hours=12)]
+
+            vol_ratio = 1.0
+            if len(hist) >= 3:
+                recent_vols = [1 for _ in hist[-3:]]
+                vol_ratio = max(1.0, volume / 50) if volume else 1.0
+
             pick = make_pick(ticker, title, price, moves, volume, is_new, spread, vol_ratio)
             pick["market"] = m
             candidates.append(pick)
@@ -948,14 +956,18 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Pin to follow. Get updates at target or stop.\n\n"
         "Not financial advice."
     )
-    await update.message.reply_text(text)
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📖 How it works", callback_data="help:about")],
+        [InlineKeyboardButton("Start", callback_data="menu:start")],
+    ])
+    await update.message.reply_text(text, reply_markup=kb)
 
 
 async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
     if not is_allowed(cid):
         return
-    await update.message.reply_text("/start /menu /picks /settings /help /list /test")
+    await update.message.reply_text("/start /menu /picks /top /settings /help /list /test")
 
 
 async def log_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -963,14 +975,20 @@ async def log_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(cid):
         return
     n = len(scored_alerts)
+    wins = sum(1 for s in scored_alerts if s.get("result") == "WON")
+    rate = int((wins / n) * 100) if n else 0
     status = "READY FOR UPGRADE" if n >= UPGRADE_GOAL else "Collecting"
-    lines = [
-        f"LOG\n{status}\n",
-        f"Closed: {n}/{UPGRADE_GOAL}\n",
-        f"Pool: {len(market_pool)}\n",
-        f"Alerts today: {alerts_today}\n",
-    ]
-    await update.message.reply_text("\n".join(lines))
+    text = (
+        f"PERFORMANCE LOG\n"
+        f"Version: 5.0\n\n"
+        f"Closed: {n}/{UPGRADE_GOAL}\n"
+        f"Status: {status}\n"
+        f"Win rate: {rate}%\n"
+        f"Alerts today: {alerts_today}\n"
+        f"Pool: {len(market_pool)}\n"
+        f"Last error: {last_discovery_error or 'none'}"
+    )
+    await update.message.reply_text(text)
 
 
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -983,26 +1001,110 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text)
 
 
-async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cid = str(update.effective_chat.id)
+    if not is_allowed(cid):
+        return
+    ensure_user(cid)
+    if not market_pool:
+        await update.message.reply_text("No markets in pool yet. Try again in a minute.")
+        return
+    best = None
+    best_score = -1
+    for ticker, m in list(market_pool.items()):
+        price = get_market_price(m)
+        if price is None:
+            continue
+        title = get_display_title(m)
+        pick = make_pick(ticker, title, price, {"1h": None}, float(m.get("volume", 0) or 0), False)
+        if pick["score"] > best_score:
+            best_score = pick["score"]
+            best = pick
+            best["market"] = m
+    if not best:
+        await update.message.reply_text("No scored pick right now.")
+        return
+    text = (
+        f"⭐ TOP PICK ⭐\n\n"
+        f"{best['title']}\n\n"
+        f"Current: {best['price']:.0%}\n"
+        f"→ {best['action']}\n"
+        f"Strength: {best['strength']}\n"
+        f"Why: {' • '.join(best['reasons'])}"
+    )
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("📍+ WATCHLIST", callback_data=f"pin:{best['ticker']}"),
+        InlineKeyboardButton("🧮", callback_data=f"calc:{best['ticker']}"),
+        InlineKeyboardButton("🔗", url=build_kalshi_url(best.get("market", {}))),
+    ]])
+    # Edit previous top message if we have one, otherwise send new
+    last_id = users[cid].get("last_top_msg_id")
+    if last_id:
+        try:
+            await context.bot.edit_message_text(
+                chat_id=cid,
+                message_id=last_id,
+                text=text,
+                reply_markup=kb,
+            )
+            return
+        except Exception:
+            pass
+    msg = await update.message.reply_text(text, reply_markup=kb)
+    users[cid]["last_top_msg_id"] = msg.message_id
+    save_state()
     cid = str(update.effective_chat.id)
     if not is_admin(cid):
         return
-    lines = [
-        "Test\n",
-        f"Pool: {len(market_pool)}",
-        f"Users: {len(users)}",
-        f"Alerts today: {alerts_today}",
-        f"Scored closed: {len(scored_alerts)}/{UPGRADE_GOAL}",
-        "",
-        "Scoring",
-        "Strong: ≥55 and ≥2 signals",
-        "Standard: ≥25 or ≥1 signal",
-        "Alert gate: long hold or big scalp and score ≥30",
-        "Cooldown: 40 min per market",
-        "Expected: 3–6 alerts/day on default settings",
-    ]
+    lines = ["🔧 Test\n"]
+    try:
+        from zoneinfo import ZoneInfo
+        now_et = datetime.now(ZoneInfo("America/New_York"))
+        lines.append(f"Time: {now_et.strftime('%I:%M %p')} ET")
+        lines.append(f"Header emoji: {get_header_emoji()}")
+    except Exception:
+        lines.append("Timezone fallback active")
+    r = kalshi_get("/series", params={"limit": 1}, timeout=8)
+    lines.append("API: OK" if r else "API: FAILED")
+    lines.append(f"Pool: {len(market_pool)} markets")
     if last_discovery_error:
-        lines.append(f"Last discovery: {last_discovery_error}")
+        lines.append(f"Discovery: {last_discovery_error}")
+    else:
+        lines.append("Discovery: clean")
+    udata = users.get(cid, {})
+    lines.append(f"Alerts: {udata.get('alert_mode', 'all')}")
+    lines.append(f"Holds: {udata.get('show_holds', 'long_only')}")
+    lines.append(f"Scalps: {udata.get('show_scalps', 'big_only')}")
+    lines.append(f"Category: {udata.get('category_filter', 'everything')}")
+    lines.append(f"Price: {udata.get('price_filter', 'any')}")
+    sample = next(iter(market_pool.values()), None)
+    if sample:
+        url = build_kalshi_url(sample)
+        title = get_display_title(sample)
+        lines.append(f"Sample title: {title}")
+        lines.append(f"Sample link: {url}")
+    else:
+        lines.append("No markets in pool")
+    lines.append("Search load: ~5-10 sec")
+    lines.append("Fresh Picks load: ~5 sec")
+    sample_entry = 0.34
+    sample_contracts = contracts_for_total(100, sample_entry)
+    sample_fee = kalshi_taker_fee(sample_contracts, sample_entry)
+    win = sample_contracts - 100
+    lines.append(
+        f"\n🧮 Calc sample ($100 @ 34%)\n"
+        f"Fee: ${sample_fee:.2f}\n"
+        f"Hold YES: +${win:.0f}\n"
+        f"Hold NO: -$100"
+    )
+    lines.append(f"\nScoring")
+    lines.append(f"Strong: ≥55 and ≥2 signals")
+    lines.append(f"Standard: ≥25 or ≥1 signal")
+    lines.append(f"Alert gate: long hold or big scalp and score ≥30")
+    lines.append(f"Cooldown: 40 min per market")
+    lines.append(f"Expected: 3–6 alerts/day on default settings")
+    lines.append(f"Alerts today: {alerts_today}")
+    lines.append(f"Scored closed: {len(scored_alerts)}/{UPGRADE_GOAL}")
     await update.message.reply_text("\n".join(lines))
 
 
@@ -1195,11 +1297,14 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     pending_calc = users[cid].get("pending_calc")
     if pending_calc:
-        nums = re.findall(r'\d+\.?\d*', text.replace("$", "").replace(",", ""))
-        if not nums:
-            await update.message.reply_text("Send a number. Example: 100")
+        cleaned = text.replace("$", "").replace(",", "").strip()
+        if not re.fullmatch(r'\d+(\.\d{1,2})?', cleaned):
+            await update.message.reply_text("Send a dollar amount. Example: 100 or 50.50")
             return
-        amount = float(nums[0])
+        amount = float(cleaned)
+        if amount <= 0 or amount > 100000:
+            await update.message.reply_text("Amount must be between $1 and $100,000.")
+            return
         ticker = pending_calc
         users[cid]["pending_calc"] = None
         save_state()
@@ -1292,6 +1397,7 @@ def main():
     app.add_handler(CommandHandler("list", list_cmd))
     app.add_handler(CommandHandler("log", log_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
+    app.add_handler(CommandHandler("top", top_cmd))
     app.add_handler(CommandHandler("test", test_cmd))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
