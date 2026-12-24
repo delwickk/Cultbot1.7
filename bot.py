@@ -1,10 +1,11 @@
 """
-Kalshi Culture Bot v3.6
-Looser filters for solo testing + fallback alerts
+Kalshi Culture Bot v3.6.1
+Python 3.14 event-loop fix + looser filters
 """
 
 import os
 import json
+import asyncio
 import logging
 import re
 import random
@@ -760,7 +761,6 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
             reasons.append("Newly listed")
             signals += 1
 
-        # Looser: allow single strong signal or low price
         if signals < 1 and not is_focus and not is_watched and price > 0.30:
             return None, 0, False, None
 
@@ -773,7 +773,6 @@ def make_recommendation(ticker, title, price, moves, reviews, volume, oi, vol_tr
 
         action = extract_specific_action(title, ticker, price, is_scalp=is_scalp, is_good_entry=is_good_entry)
 
-        # Much looser volume gate
         if volume < 5 and not is_focus and not is_watched and q <= 0 and vote_boost == 0 and price > 0.35:
             return None, 0, False, None
         if score < 8 and not is_focus and not is_watched and vote_boost == 0 and price > 0.30:
@@ -920,7 +919,6 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
         last_check_time = now
         recent_alerts_cache = [c[2] for c in top]
 
-        # Fallback: if nothing passed, still surface the cheapest markets
         if not top and all_markets:
             fallback = []
             for m in all_markets[:20]:
@@ -1425,7 +1423,9 @@ def main():
     job_queue = app.job_queue
     job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=30)
 
-    logger.info("Culture Bot v3.6 started")
+    logger.info("Culture Bot v3.6.1 started")
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     app.run_polling(drop_pending_updates=True)
 
 
