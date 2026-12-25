@@ -32,12 +32,12 @@ KALSHI_BASE_FALLBACK = "https://api.elections.kalshi.com/trade-api/v2"
 STATE_FILE = Path("/tmp/bot_state.json")
 
 MEDIA_KEYWORDS = [
-    "movie", "film", "oscar", "academy", "award", "actor", "actress",
-    "box office", "rotten", "tomatometer", "rt score", "netflix", "disney",
-    "marvel", "cover", "perform", "grammy", "emmy", "golden globe",
-    "critics", "sag", "best picture", "best actor", "best actress",
-    "premiere", "release", "hollywood", "celebrity", "star", "doomsday",
-    "secret wars", "avengers", "harry", "potter", "wizard"
+    "actor", "actress", "oscar", "academy", "award", "best actor", "best actress",
+    "movie", "film", "box office", "rotten", "tomatometer", "rt score",
+    "cover", "vogue", "premiere", "release", "hollywood", "celebrity",
+    "grammy", "emmy", "golden globe", "critics", "sag", "best picture",
+    "netflix", "disney", "marvel", "doomsday", "secret wars", "avengers",
+    "harry", "potter", "perform", "star"
 ]
 
 users: Dict[str, dict] = {}
@@ -484,7 +484,7 @@ def get_entertainment_markets(target=15):
                 found = mr.json().get("markets", [])
                 for m in found:
                     title = (m.get("title") or "").lower()
-                    if any(k in title for k in MEDIA_KEYWORDS):
+                    if any(k in title for k in MEDIA_KEYWORDS) or is_media_series({"title": title, "ticker": st}):
                         m["_series"] = st
                         if not m.get("close_time"):
                             full = refresh_market(m.get("ticker"))
@@ -1232,10 +1232,11 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         n = len(scored_alerts)
         wins = sum(1 for s in scored_alerts if s.get("result") == "WON")
         rate = int((wins / n) * 100) if n else 0
+        pool_size = len(market_pool)
         media_count = sum(1 for m in market_pool.values() if any(k in (m.get("title") or "").lower() for k in MEDIA_KEYWORDS))
-        non_media = len(market_pool) - media_count
+        media_pct = int((media_count / pool_size) * 100) if pool_size else 0
         r = kalshi_get("/series", params={"category": "Entertainment", "limit": 1}, timeout=8)
-        api_ok = "OK" if r else "FAILED"
+        api_ok = bool(r)
         try:
             from zoneinfo import ZoneInfo
             now_et = datetime.now(ZoneInfo("America/New_York"))
@@ -1246,43 +1247,56 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         udata = users.get(cid, {})
         sample = next(iter(market_pool.values()), None)
         sample_title = get_display_title(sample) if sample else "none"
-        sample_url = build_kalshi_url(sample) if sample else "none"
         close_label, days_left = get_close_info(sample) if sample else (None, None)
         close_ok = close_label is not None and days_left is not None
-        sample_entry = 0.34
-        sample_contracts = contracts_for_total(100, sample_entry)
-        sample_fee = kalshi_taker_fee(sample_contracts, sample_entry)
-        win = sample_contracts - 100
+        search_count = 0
+        try:
+            search_count = len(search_markets("vogue", limit=3))
+        except Exception:
+            pass
+        search_pct = min(100, search_count * 33)
+        pick_ok = False
+        try:
+            if sample:
+                price = get_market_price(sample)
+                if price:
+                    p = make_pick(sample.get("ticker", ""), sample_title, price, {"1h": None}, 0, False)
+                    pick_ok = bool(p.get("action"))
+        except Exception:
+            pass
+        goal_pct = int((n / UPGRADE_GOAL) * 100) if UPGRADE_GOAL else 0
         text = (
             f"🧪 TEST\n\n"
             f"Time: {time_str} ET\n"
             f"Header emoji: {emoji}\n"
-            f"{'🟢' if r else '🔴'} API: {api_ok}\n"
-            f"{'🟢' if media_count == len(market_pool) else '🔴'} Pool: {len(market_pool)} markets\n"
-            f"{'🟢' if non_media == 0 else '🔴'} Media titles: {media_count}\n"
-            f"{'🟢' if non_media == 0 else '🔴'} Non-media titles: {non_media}\n"
+            f"\n🟢/🔴 Status\n"
+            f"{'🟢' if api_ok else '🔴'} API connection: {'yes' if api_ok else 'no'}\n"
+            f"{'🟢' if media_pct >= 80 else '🔴'} Entertainment pool: {media_pct}% ({media_count}/{pool_size})\n"
+            f"{'🟢' if close_ok else '🔴'} Close date readable: {'yes' if close_ok else 'no'}\n"
+            f"{'🟢' if search_pct > 0 else '🔴'} Search works: {search_pct}%\n"
+            f"{'🟢' if pick_ok else '🔴'} Pick builds: {'yes' if pick_ok else 'no'}\n"
+            f"{'🟢' if not last_discovery_error else '🔴'} Discovery: {last_discovery_error or 'clean'}\n"
+            f"\nSettings\n"
             f"Alerts: {udata.get('alert_mode', 'all')}\n"
             f"Holds: {udata.get('show_holds', 'long_only')}\n"
             f"Scalps: {udata.get('show_scalps', 'big_only')}\n"
             f"Category: {udata.get('category_filter', 'everything')}\n"
-            f"Price: {udata.get('price_filter', 'any')}\n"
-            f"Sample: {sample_title}\n"
-            f"Link: {sample_url}\n"
-            f"\n🧮 Calc sample ($100 @ 34%)\n"
-            f"Fee: ${sample_fee:.2f}\n"
-            f"Hold YES: +${win:.0f}\n"
-            f"Hold NO: -$100\n"
-            f"\nScoring\n"
-            f"Strong: ≥55 and ≥2 signals\n"
-            f"Standard: ≥25 or ≥1 signal\n"
-            f"Alert gate: long hold or big scalp and score ≥30\n"
-            f"Cooldown: 40 min per market\n"
-            f"Expected: 3–6 alerts/day\n"
-            f"Alerts today: {alerts_today}\n"
-            f"Scored closed: {n}/{UPGRADE_GOAL}\n"
+            f"\nProgress\n"
+            f"Scored closed: {n}/{UPGRADE_GOAL} ({goal_pct}%)\n"
             f"Win rate: {rate}%\n"
-            f"{'🟢' if not last_discovery_error else '🔴'} Discovery: {last_discovery_error or 'clean'}\n"
-            f"🟢 Commands isolated: yes"
+            f"Alerts today: {alerts_today}\n"
+            f"\nSample\n"
+            f"{sample_title}\n"
+            f"Closes: {close_label or 'unknown'} ({days_left}d)\n"
+            f"\n─────────────\n"
+            f"🔑 Key\n"
+            f"API connection — bot can reach Kalshi\n"
+            f"Entertainment pool — % of markets that match actor/movie keywords\n"
+            f"Close date readable — bot can parse when the sample market ends\n"
+            f"Search works — % of a sample search that returned results\n"
+            f"Pick builds — bot can turn a market into a recommendation\n"
+            f"Discovery — last scan finished without error\n"
+            f"Progress — closed scored alerts toward the 50 goal\n"
         )
         await update.message.reply_text(text)
     except Exception as e:
