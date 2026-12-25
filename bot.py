@@ -58,6 +58,7 @@ discovery_offset = 0
 alerts_today = 0
 last_alert_day = None
 user_alert_counts: Dict[str, List[datetime]] = {}
+empty_scan_count = 0
 MAX_POOL = 80
 UPGRADE_GOAL = 50
 LAUNCH_GOAL = 30
@@ -572,6 +573,9 @@ def get_entertainment_markets(target=15):
         else:
             last_discovery_error = ""
         logger.info(f"Discovery: {len(markets)} markets from {checked} series")
+        if not markets:
+            global empty_scan_count
+            empty_scan_count += 1
         return markets[:target]
     except Exception as e:
         last_discovery_error = str(e)
@@ -1474,6 +1478,7 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Scored closed: {n}/{UPGRADE_GOAL} ({goal_pct}%)\n"
             f"Win rate: {rate}%\n"
             f"Alerts today: {alerts_today}\n"
+            f"Empty scans: {empty_scan_count}\n"
             f"\nSample\n"
             f"{sample_title}\n"
             f"Closes: {close_label or 'unknown'} ({days_left}d)\n"
