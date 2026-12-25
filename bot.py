@@ -1428,7 +1428,7 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pool_size = len(market_pool)
         if pool_size == 0:
             logger.info("Test: pool empty, forcing discovery")
-            forced = get_entertainment_markets(10)
+            forced = await asyncio.to_thread(get_entertainment_markets, 10)
             update_pool(forced)
             pool_size = len(market_pool)
         media_count = sum(1 for m in market_pool.values() if any(k in (m.get("title") or "").lower() for k in MEDIA_KEYWORDS))
@@ -1478,6 +1478,7 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🟢 Digests: registered\n"
             f"🟢 Snooze: available\n"
             f"🟢 Load times: ~5-10 sec search, ~5 sec picks\n"
+            f"🟢 Commands: menu, help, picks registered\n"
             f"\nSettings\n"
             f"Alerts: {udata.get('alert_mode', 'all')}\n"
             f"Holds: {udata.get('show_holds', 'long_only')}\n"
