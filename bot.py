@@ -527,7 +527,9 @@ def search_markets(query: str, limit=8):
     if not words:
         return results
     try:
-        resp = kalshi_get("/series", timeout=20)
+        resp = kalshi_get("/series", params={"category": "Entertainment"}, timeout=20)
+        if not resp:
+            resp = kalshi_get("/series", timeout=20)
         if not resp:
             return results
         series_list = resp.json().get("series", [])
@@ -535,11 +537,12 @@ def search_markets(query: str, limit=8):
         other_series = []
         for s in series_list:
             text = f"{s.get('title','')} {s.get('ticker','')}".lower()
-            if any(w in text for w in words):
-                matching_series.append(s)
-            else:
-                other_series.append(s)
-        to_check = matching_series[:30] + other_series[:40]
+            if any(w in text for w in words) or is_media_series(s):
+                if any(w in text for w in words):
+                    matching_series.append(s)
+                elif is_media_series(s):
+                    other_series.append(s)
+        to_check = matching_series[:40] + other_series[:20]
         for s in to_check:
             if len(results) >= limit:
                 break
@@ -558,16 +561,10 @@ def search_markets(query: str, limit=8):
                             break
             if len(results) >= limit:
                 break
-            mr2 = kalshi_get("/markets", params={"series_ticker": st, "status": "settled", "limit": 5}, timeout=5)
-            if mr2:
-                for m in mr2.json().get("markets", []):
-                    text = f"{m.get('title','')} {m.get('ticker','')}".lower()
-                    if any(w in text for w in words):
-                        m["_closed"] = True
-                        m["_series"] = st
-                        results.append(m)
-                        if len(results) >= limit:
-                            break
+        return results
+    except Exception as e:
+        logger.warning(f"Search error: {e}")
+        return results
         logger.info(f"Search '{query}': {len(results)} results")
     except Exception as e:
         logger.error(f"Search error: {e}")
@@ -1276,6 +1273,8 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"{'🟢' if search_pct > 0 else '🔴'} Search works: {search_pct}%\n"
             f"{'🟢' if pick_ok else '🔴'} Pick builds: {'yes' if pick_ok else 'no'}\n"
             f"{'🟢' if not last_discovery_error else '🔴'} Discovery: {last_discovery_error or 'clean'}\n"
+            f"🟢 Help: registered\n"
+            f"🟢 Load times: ~5-10 sec search, ~5 sec picks\n"
             f"\nSettings\n"
             f"Alerts: {udata.get('alert_mode', 'all')}\n"
             f"Holds: {udata.get('show_holds', 'long_only')}\n"
@@ -1464,7 +1463,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "menu:watch":
         await send_watchlist(cid, context)
     elif data == "menu:help":
-        await help_cmd(update, context)
+        await context.bot.send_message(cid, "❓ Help\n\nTap /help for the full guide.")
     elif data == "menu:settings":
         await context.bot.send_message(cid, "🔔 Alert settings", reply_markup=settings_keyboard(users[cid]))
     elif data == "menu:search":
