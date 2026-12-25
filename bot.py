@@ -842,8 +842,9 @@ def settings_keyboard(udata: dict) -> InlineKeyboardMarkup:
          InlineKeyboardButton(f"{'🟩' if scalps=='small_only' else '🟥'} Small", callback_data="set:scalps:small_only"),
          InlineKeyboardButton(f"{'🟩' if scalps=='all' else '🟥'} All", callback_data="set:scalps:all")],
         [InlineKeyboardButton(f"{'🟩' if cat=='everything' else '🟥'} All", callback_data="set:cat:everything"),
-         InlineKeyboardButton(f"{'🟩' if cat=='actors' else '🟥'} Actors", callback_data="set:cat:actors"),
-         InlineKeyboardButton(f"{'🟩' if cat=='movies' else '🟥'} Movies", callback_data="set:cat:movies")],
+         InlineKeyboardButton(f"{'🟩' if cat=='actors' else '🟥'} Actors", callback_data="set:cat:actors")],
+        [InlineKeyboardButton(f"{'🟩' if cat=='movies' else '🟥'} Movies", callback_data="set:cat:movies"),
+         InlineKeyboardButton(f"{'🟩' if cat=='awards' else '🟥'} Awards", callback_data="set:cat:awards")],
         [InlineKeyboardButton(f"{'🟩' if price=='any' else '🟥'} Any", callback_data="set:price:any"),
          InlineKeyboardButton(f"{'🟩' if price=='under40' else '🟥'} Under 40", callback_data="set:price:under40")],
         [InlineKeyboardButton(f"{'🟩' if price=='30' else '🟥'} Under 30", callback_data="set:price:30"),
@@ -868,6 +869,12 @@ def build_alert_text(pick: dict, close_label: Optional[str], days_left: Optional
 
 
 def build_alert_keyboard(ticker: str, market: dict) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("📌", callback_data=f"pin:{ticker}"),
+        InlineKeyboardButton("🧮", callback_data=f"calc:{ticker}"),
+        InlineKeyboardButton("🔁", callback_data=f"refresh:alert:{ticker}"),
+        InlineKeyboardButton("🔗", url=build_kalshi_url(market)),
+    ]])
     return InlineKeyboardMarkup([[
         InlineKeyboardButton("📌", callback_data=f"pin:{ticker}"),
         InlineKeyboardButton("🧮", callback_data=f"calc:{ticker}"),
@@ -916,7 +923,7 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
             ticker = m.get("ticker")
             title = get_display_title(m)
             price = get_market_price(m)
-            if not ticker or price is None:
+            if not ticker or price is None or price < 0.05:
                 continue
             volume = float(m.get("volume_fp") or m.get("volume") or 0)
             bid = float(m.get("yes_bid_dollars") or m.get("yes_bid") or 0)
@@ -1957,7 +1964,7 @@ async def daily_analysis(context: ContextTypes.DEFAULT_TYPE):
         for m in markets:
             ticker = m.get("ticker")
             price = get_market_price(m)
-            if not ticker or price is None:
+            if not ticker or price is None or price < 0.05:
                 continue
             title = get_display_title(m)
             close_label, days_left = get_close_info(m)
