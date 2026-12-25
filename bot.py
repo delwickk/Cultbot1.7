@@ -485,6 +485,10 @@ def get_entertainment_markets(target=15):
                     title = (m.get("title") or "").lower()
                     if any(k in title for k in MEDIA_KEYWORDS):
                         m["_series"] = st
+                        if not m.get("close_time"):
+                            full = refresh_market(m.get("ticker"))
+                            if full:
+                                m.update(full)
                         markets.append(m)
             else:
                 errors.append(st)
@@ -570,16 +574,28 @@ def search_markets(query: str, limit=8):
 
 
 def get_close_info(market: dict) -> Tuple[Optional[str], Optional[int]]:
-    raw = market.get("close_time") or market.get("expected_expiration_time") or ""
+    raw = (
+        market.get("close_time")
+        or market.get("expected_expiration_time")
+        or market.get("latest_expiration_time")
+        or market.get("expiration_time")
+        or ""
+    )
     if not raw:
         return None, None
     try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        raw = str(raw).replace("Z", "+00:00")
+        if "." in raw and "+" in raw:
+            raw = raw.split(".")[0] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
         now = datetime.now(timezone.utc)
-        days = (dt - now).days
+        days = max(0, (dt - now).days)
         label = dt.strftime("%b %d, %Y")
         return label, days
-    except Exception:
+    except Exception as e:
+        logger.warning(f"close parse failed: {raw} {e}")
         return None, None
 
 
@@ -1230,6 +1246,8 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         sample = next(iter(market_pool.values()), None)
         sample_title = get_display_title(sample) if sample else "none"
         sample_url = build_kalshi_url(sample) if sample else "none"
+        close_label, days_left = get_close_info(sample) if sample else (None, None)
+        close_ok = close_label is not None and days_left is not None
         sample_entry = 0.34
         sample_contracts = contracts_for_total(100, sample_entry)
         sample_fee = kalshi_taker_fee(sample_contracts, sample_entry)
