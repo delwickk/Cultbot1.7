@@ -486,101 +486,37 @@ def alert_eligible(pick: dict, udata: dict) -> bool:
     return False
 
 
-# --- Discovery: Entertainment series with keyword fallback ---
+# --- Discovery: query known entertainment series for active markets ---
+KNOWN_SERIES = [
+    "KXROLEINPRODUCTIONDOOMSDAY", "KXROLEINPRODUCTION", "KXMOVIECAST",
+    "KXPERFORMROLE", "KXSAGAWARDCAST", "KXOSCARCASTING",
+]
+
 def get_entertainment_markets(target=15):
-    global discovery_offset, last_discovery_error
+    global last_discovery_error, empty_scan_count
     markets = []
-    errors = []
     try:
-        resp = None
-        for attempt in range(3):
-            resp = kalshi_get("/series", params={"category": "Entertainment"}, timeout=25)
-            if resp:
-                break
-            time.sleep(1 + attempt)
-        if not resp:
-            last_discovery_error = "Series call failed after retries"
-            fallback_words = ["actor", "oscar", "vogue", "movie", "film", "award"]
-            for word in fallback_words:
-                try:
-                    found = search_markets(word, limit=5)
-                    for m in found:
-                        if m.get("ticker") and m["ticker"] not in [x.get("ticker") for x in markets]:
-                            markets.append(m)
-                            if len(markets) >= target:
-                                break
-                    if len(markets) >= target:
-                        break
-                except Exception:
-                    continue
-            if markets:
-                last_discovery_error = ""
-                return markets[:target]
-            return []
-        series_list = resp.json().get("series", [])
-        media = [s for s in series_list if is_media_series(s)]
-        if not media:
-            last_discovery_error = "No media series matched"
-            return []
-        total = len(media)
-        start = discovery_offset % total
-        checked = 0
-        for s in media[start:start+15]:
+        for st in KNOWN_SERIES:
             if len(markets) >= target:
                 break
-            checked += 1
-            st = s.get("ticker")
-            if not st:
-                continue
-            mr = None
-            for attempt in range(3):
-                mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 3}, timeout=10)
-                if mr:
-                    break
-                time.sleep(1 + attempt)
+            mr = kalshi_get("/markets", params={"series_ticker": st, "limit": 10}, timeout=10)
             if mr:
-                found = mr.json().get("markets", [])
-                for m in found:
-                    m["_series"] = st
-                    if not m.get("close_time"):
-                        full = refresh_market(m.get("ticker"))
-                        if full:
-                            m.update(full)
-                    markets.append(m)
-            else:
-                errors.append(st)
-        discovery_offset = (discovery_offset + 20) % max(total, 1)
-        if not markets and errors:
-            last_discovery_error = f"Checked {checked} series, {len(errors)} failed"
-        elif not markets:
-            fallback_words = ["actor", "oscar", "vogue", "movie", "film", "award", "cover", "premiere"]
-            for word in fallback_words:
-                try:
-                    found = search_markets(word, limit=5)
-                    for m in found:
-                        if m.get("ticker") and m["ticker"] not in [x.get("ticker") for x in markets]:
-                            markets.append(m)
-                            if len(markets) >= target:
-                                break
-                    if len(markets) >= target:
-                        break
-                except Exception:
-                    continue
-            if markets:
-                last_discovery_error = ""
-            else:
-                last_discovery_error = f"Checked {checked} series, none had open markets"
+                for m in mr.json().get("markets", []):
+                    if m.get("status") in ("active", "open"):
+                        m["_series"] = st
+                        markets.append(m)
+                        if len(markets) >= target:
+                            break
+        if not markets:
+            last_discovery_error = "No active entertainment markets found"
+            empty_scan_count += 1
         else:
             last_discovery_error = ""
-        logger.info(f"Discovery: {len(markets)} markets from {checked} series")
-        if not markets:
-            global empty_scan_count
-            empty_scan_count += 1
+        logger.info(f"Discovery: {len(markets)} markets from known series")
         return markets[:target]
     except Exception as e:
         last_discovery_error = str(e)
         logger.error(f"Discovery error: {e}")
-        return []
 
 
 def update_pool(markets):
@@ -1474,6 +1410,7 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"{'🟢' if search_pct > 0 else '🔴'} Search works: {search_pct}%\n"
             f"{'🟢' if pick_ok else '🔴'} Pick builds: {'yes' if pick_ok else 'no'}\n"
             f"{'🟢' if not last_discovery_error else '🔴'} Discovery: {last_discovery_error or 'clean'}\n"
+            f"🟢 Markets found: {pool_size}\n"
             f"🟢 Help: registered\n"
             f"🟢 Digests: registered\n"
             f"🟢 Snooze: available\n"
