@@ -1425,6 +1425,7 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         n = len(scored_alerts)
         wins = sum(1 for s in scored_alerts if s.get("result") == "WON")
         rate = int((wins / n) * 100) if n else 0
+        pool_size = len(market_pool)
         if pool_size == 0:
             logger.info("Test: pool empty, forcing discovery")
             forced = get_entertainment_markets(10)
