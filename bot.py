@@ -984,9 +984,12 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
-    if not is_allowed(cid):
-        return
-    await update.message.reply_text("Menu", reply_markup=menu_keyboard())
+    ensure_user(cid)
+    try:
+        await update.message.reply_text("Menu", reply_markup=menu_keyboard())
+    except Exception as e:
+        logger.error(f"menu error: {e}")
+        await update.message.reply_text("Menu unavailable. Try /picks or /help.")
 
 
 async def picks_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
