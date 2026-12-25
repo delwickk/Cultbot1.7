@@ -28,7 +28,7 @@ OMDB_API_KEY = os.getenv("OMDB_API_KEY", "")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_MINUTES", "15"))
 
 KALSHI_BASE = "https://external-api.kalshi.com/trade-api/v2"
-KALSHI_BASE_FALLBACK = "https://api.kalshi.com/trade-api/v2"
+KALSHI_BASE_FALLBACK = "https://api.elections.kalshi.com/trade-api/v2"
 STATE_FILE = Path("/tmp/bot_state.json")
 
 MEDIA_KEYWORDS = [
@@ -776,6 +776,8 @@ def watchlist_keyboard(ticker: str, market: dict, has_custom: bool) -> InlineKey
 # - Prefer short labels or emoji-only buttons so they fit on one line.
 # - Avoid long titles in button text; put detail in the message body.
 # - Use show_alert=True for quick info (like ⌚) so it doesn’t push the chat.
+
+def menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🍃 Fresh Picks", callback_data="menu:picks"),
          InlineKeyboardButton("🔍 Search", callback_data="menu:search")],
