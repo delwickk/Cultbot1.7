@@ -584,6 +584,7 @@ def get_entertainment_markets(target=15):
 
 
 def update_pool(markets):
+    added = 0
     for m in markets:
         t = m.get("ticker")
         if t:
@@ -591,9 +592,11 @@ def update_pool(markets):
                 m["_series"] = m.get("series_ticker") or ""
             market_pool[t] = m
             ticker_titles[t] = get_display_title(m)
+            added += 1
     if len(market_pool) > MAX_POOL:
         for k in list(market_pool.keys())[:-MAX_POOL]:
             market_pool.pop(k, None)
+    logger.info(f"Pool update: added {added}, total {len(market_pool)}")
 
 
 def search_markets(query: str, limit=8):
@@ -968,6 +971,7 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
                 if status == "down":
                     return
             new_markets = get_entertainment_markets(20)
+            logger.info(f"Discovery returned {len(new_markets)} markets")
             update_pool(new_markets)
             logger.info(f"Pool after discovery: {len(market_pool)}")
 
@@ -1421,7 +1425,11 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         n = len(scored_alerts)
         wins = sum(1 for s in scored_alerts if s.get("result") == "WON")
         rate = int((wins / n) * 100) if n else 0
-        pool_size = len(market_pool)
+        if pool_size == 0:
+            logger.info("Test: pool empty, forcing discovery")
+            forced = get_entertainment_markets(10)
+            update_pool(forced)
+            pool_size = len(market_pool)
         media_count = sum(1 for m in market_pool.values() if any(k in (m.get("title") or "").lower() for k in MEDIA_KEYWORDS))
         media_pct = int((media_count / pool_size) * 100) if pool_size else 0
         r = kalshi_get("/series", params={"category": "Entertainment", "limit": 1}, timeout=8)
