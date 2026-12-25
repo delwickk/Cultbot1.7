@@ -467,7 +467,7 @@ def get_entertainment_markets(target=15):
         total = len(media)
         start = discovery_offset % total
         checked = 0
-        for s in media[start:start+30]:
+        for s in media[start:start+15]:
             if len(markets) >= target:
                 break
             checked += 1
@@ -475,11 +475,11 @@ def get_entertainment_markets(target=15):
             if not st:
                 continue
             mr = None
-            for attempt in range(2):
-                mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 5}, timeout=8)
+            for attempt in range(3):
+                mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 3}, timeout=10)
                 if mr:
                     break
-                time.sleep(0.5)
+                time.sleep(1 + attempt)
             if mr:
                 found = mr.json().get("markets", [])
                 for m in found:
