@@ -356,11 +356,11 @@ def format_action(pick_type: str, price: float, emoji: str) -> str:
     pct = int(price * 100)
     if pick_type == "scalp":
         if emoji == "🔪":
-            return f"🔪 Scalp — enter ↓ {pct+2}%, exit {pct+8}–{pct+12}%"
-        return f"🥄 Scalp — enter ↓ {pct+2}%, exit {pct+3}–{pct+6}%"
+            return f"🔪 Scalp YES — enter under {pct+2}%, exit {pct+8}–{pct+12}%"
+        return f"🥄 Scalp YES — enter under {pct+2}%, exit {pct+3}–{pct+6}%"
     if pick_type == "long_hold":
-        return f"🔐 Long hold — enter ↓ {pct+3}%, target 70%↑"
-    return f"🔐 Short hold — enter ↓ {pct+3}%, target {min(90, pct+15)}–{min(95, pct+25)}%"
+        return f"🔐 Long hold YES — enter under {pct+3}%, target 70%+"
+    return f"🔐 Short hold YES — enter under {pct+3}%, target {min(90, pct+15)}–{min(95, pct+25)}%"
 
 
 def get_target_and_stop(pick: dict, custom: Optional[dict] = None) -> Tuple[float, float]:
@@ -584,7 +584,36 @@ def get_close_info(market: dict) -> Tuple[Optional[str], Optional[int]]:
         return None, None
 
 
-def make_pick(ticker, title, price, moves, volume, is_new, spread=0.05, vol_ratio=1.0, days_left=None) -> dict:
+def get_extra_signals(ticker: str) -> dict:
+    out = {"oi": None, "imbalance": None, "yes_trades": None}
+    try:
+        r = kalshi_get(f"/markets/{ticker}", timeout=6)
+        if r:
+            m = r.json().get("market") or {}
+            oi = m.get("open_interest_fp") or m.get("open_interest")
+            if oi:
+                out["oi"] = float(oi)
+        ob = kalshi_get(f"/markets/{ticker}/orderbook", params={"depth": 3}, timeout=6)
+        if ob:
+            book = ob.json().get("orderbook_fp") or {}
+            yes = book.get("yes_dollars") or []
+            no = book.get("no_dollars") or []
+            yes_sz = sum(float(x.get("count_fp") or 0) for x in yes[:3])
+            no_sz = sum(float(x.get("count_fp") or 0) for x in no[:3])
+            total = yes_sz + no_sz
+            if total > 0:
+                out["imbalance"] = (yes_sz - no_sz) / total
+        tr = kalshi_get("/markets/trades", params={"ticker": ticker, "limit": 20}, timeout=6)
+        if tr:
+            trades = tr.json().get("trades") or []
+            yes_ct = sum(1 for t in trades if t.get("taker_outcome_side") == "yes")
+            out["yes_trades"] = yes_ct / max(len(trades), 1)
+    except Exception:
+        pass
+    return out
+
+
+def make_pick(ticker, title, price, moves, volume, is_new, spread=0.05, vol_ratio=1.0, days_left=None, extra=None) -> dict:
     score = 0
     signals = 0
     reasons = []
@@ -592,66 +621,106 @@ def make_pick(ticker, title, price, moves, volume, is_new, spread=0.05, vol_rati
     move = abs(move_1h or 0)
 
     if price <= 0.22:
-        score += 30
+        score += 28
         signals += 1
         reasons.append("Low price")
     elif price <= 0.32:
-        score += 18
+        score += 16
         signals += 1
         reasons.append("Good price")
     elif price <= 0.40:
-        score += 8
+        score += 6
         reasons.append("Fair price")
 
     if move >= 8:
-        score += 25
+        score += 22
         signals += 1
         reasons.append(f"{move:.0f}% move")
     elif move >= 5:
-        score += 16
+        score += 14
         signals += 1
         reasons.append(f"{move:.0f}% move")
     elif move >= 3:
-        score += 8
+        score += 6
         signals += 1
 
     if spread <= 0.02:
-        score += 15
+        score += 14
         signals += 1
         reasons.append("Tight spread")
     elif spread <= 0.03:
-        score += 8
+        score += 7
         signals += 1
         reasons.append("Tight spread")
     elif spread <= 0.05:
-        score += 3
+        score += 2
 
     if vol_ratio >= 2.0:
-        score += 15
+        score += 16
         signals += 1
         reasons.append(f"Vol {vol_ratio:.1f}x")
     elif vol_ratio >= 1.5:
         score += 8
         reasons.append(f"Vol {vol_ratio:.1f}x")
     elif volume > 50:
-        score += 4
+        score += 3
         reasons.append("Volume up")
 
     if is_new:
-        score += 10
+        score += 8
         signals += 1
         reasons.append("New")
 
     if days_left is not None:
         if days_left <= 3:
-            score += 8
+            score += 6
             reasons.append(f"Closes in {days_left}d")
         elif days_left <= 7:
-            score += 4
+            score += 3
             reasons.append(f"Closes in {days_left}d")
         elif days_left >= 60:
-            score -= 3
+            score -= 2
             reasons.append("Long runway")
+
+    # Confluence: low price + volume spike
+    if price <= 0.25 and vol_ratio >= 1.5:
+        score += 6
+        reasons.append("Price + volume")
+
+    # Strategy 1: recent move range (volatility proxy)
+    if move >= 5 and spread <= 0.04:
+        score += 4
+        reasons.append("Active range")
+
+    # Strategy 2: quiet accumulation (low move + volume)
+    if move < 3 and vol_ratio >= 1.5 and price <= 0.30:
+        score += 5
+        reasons.append("Quiet volume")
+
+    # Strategy 3: time pressure + low price
+    if days_left is not None and days_left <= 7 and price <= 0.25:
+        score += 4
+        reasons.append("Time + price")
+
+    # Strategy 4: lag (price up recently + volume up now)
+    if move_1h is not None and move_1h > 2 and vol_ratio >= 1.3:
+        score += 5
+        reasons.append("Lag up")
+
+    # Strategy 5: open interest
+    if extra and extra.get("oi") and extra["oi"] > 100:
+        score += 4
+        reasons.append("High OI")
+
+    # Strategy 6: order book imbalance (more yes bids)
+    if extra and extra.get("imbalance") is not None and extra["imbalance"] > 0.2:
+        score += 5
+        reasons.append("Bid skew")
+
+    # Strategy 7: recent yes trade flow
+    if extra and extra.get("yes_trades") is not None and extra["yes_trades"] > 0.6:
+        score += 4
+        reasons.append("Yes flow")
 
     sent = simple_sentiment(title)
     if sent >= 0.3:
@@ -745,6 +814,29 @@ def settings_keyboard(udata: dict) -> InlineKeyboardMarkup:
     ])
 
 
+def build_alert_text(pick: dict, close_label: Optional[str], days_left: Optional[int]) -> str:
+    close_line = f"Closes: {close_label} ({days_left}d)\n" if close_label and days_left is not None else ""
+    return (
+        f"{pick['emoji']} {pick['pick_type'].replace('_', ' ').title()}\n\n"
+        f"{pick['title']}\n\n"
+        f"Current: {pick['price']:.0%}\n"
+        f"{close_line}"
+        f"→ {pick['action']}\n"
+        f"Strength: {pick['strength']}\n"
+        f"Why: {' • '.join(pick['reasons'])}"
+    )
+
+
+def build_alert_keyboard(ticker: str, market: dict) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("📌", callback_data=f"pin:{ticker}"),
+        InlineKeyboardButton("🧮", callback_data=f"calc:{ticker}"),
+        InlineKeyboardButton("📅", callback_data=f"life:{ticker}"),
+        InlineKeyboardButton("🔁", callback_data=f"refresh:alert:{ticker}"),
+        InlineKeyboardButton("🔗", url=build_kalshi_url(market)),
+    ]])
+
+
 async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
     global alerts_today, last_alert_day
     logger.info(f"=== Check | pool {len(market_pool)} ===")
@@ -795,6 +887,13 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
             candidates.append(pick)
 
         candidates.sort(key=lambda x: -x["score"])
+        # Fetch extra signals only for top candidates to limit API calls
+        for c in candidates[:6]:
+            extra = get_extra_signals(c["ticker"])
+            if extra:
+                c2 = make_pick(c["ticker"], c["title"], c["price"], {"1h": None}, 0, False, extra=extra)
+                c["score"] = max(c["score"], c2["score"])
+                c["reasons"] = list(dict.fromkeys(c["reasons"] + c2["reasons"]))[:4]
         to_send = [c for c in candidates if c["strength"] in ("Strong", "Standard") and c.get("score", 0) >= 30 and (
             c.get("pick_type") == "long_hold" or (c.get("pick_type") == "scalp" and c.get("emoji") == "🔪")
         )]
@@ -829,8 +928,10 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
                     f"Why: {' • '.join(pick['reasons'])}\n"
                 )
                 buttons.append([
-                    InlineKeyboardButton("📍+ WATCHLIST", callback_data=f"pin:{pick['ticker']}"),
+                    InlineKeyboardButton("📌", callback_data=f"pin:{pick['ticker']}"),
                     InlineKeyboardButton("🧮", callback_data=f"calc:{pick['ticker']}"),
+                    InlineKeyboardButton("📅", callback_data=f"life:{pick['ticker']}"),
+                    InlineKeyboardButton("🔁", callback_data=f"refresh:alert:{pick['ticker']}"),
                     InlineKeyboardButton("🔗", url=build_kalshi_url(pick.get("market", {}))),
                 ])
             text = "\n".join(lines)
@@ -1445,6 +1546,26 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             msg = f"⌚ {title}\nClose time unknown"
         await query.answer(msg, show_alert=True)
 
+    elif data.startswith("refresh:alert:"):
+        ticker = data.split(":", 2)[2]
+        m = refresh_market(ticker) or market_pool.get(ticker) or {}
+        if not m:
+            await query.answer("Market not found", show_alert=True)
+            return
+        title = get_display_title(m)
+        price = get_market_price(m)
+        if price is None:
+            await query.answer("No price right now", show_alert=True)
+            return
+        close_label, days_left = get_close_info(m)
+        pick = make_pick(ticker, title, price, {"1h": None}, float(m.get("volume", 0) or 0), False, days_left=days_left)
+        text = build_alert_text(pick, close_label, days_left)
+        kb = build_alert_keyboard(ticker, m)
+        try:
+            await query.edit_message_text(text, reply_markup=kb)
+        except Exception:
+            await query.answer("Could not refresh", show_alert=True)
+
     elif data == "refresh:picks":
         await send_picks(cid, context, edit_message=query.message)
 
@@ -1591,7 +1712,7 @@ async def daily_analysis(context: ContextTypes.DEFAULT_TYPE):
             sectors.setdefault(cat, []).append(pick["score"])
             scored.append((pick["score"], title, price, close_label, days_left, pick["strength"]))
         scored.sort(reverse=True)
-        lines = ["📊 Daily Analysis\n"]
+        lines = ["☀️ GOOD MORNING WORLD ☀️\n"]
         for score, title, price, close_label, days_left, strength in scored[:5]:
             close = f" · {days_left}d" if days_left is not None else ""
             lines.append(f"• {title}\n  {price:.0%} · {strength}{close}")
