@@ -484,7 +484,7 @@ def get_entertainment_markets(target=15):
                 found = mr.json().get("markets", [])
                 for m in found:
                     title = (m.get("title") or "").lower()
-                    if any(k in title for k in MEDIA_KEYWORDS) or is_media_series({"title": title, "ticker": st}):
+                    if any(k in title for k in MEDIA_KEYWORDS) or is_media_series({"title": title, "ticker": st}) or "actor" in title or "movie" in title or "film" in title:
                         m["_series"] = st
                         if not m.get("close_time"):
                             full = refresh_market(m.get("ticker"))
@@ -1288,16 +1288,11 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"{sample_title}\n"
             f"Closes: {close_label or 'unknown'} ({days_left}d)\n"
             f"\n─────────────\n"
-            f"🔑 Key (tap to expand)\n"
-            f"||API connection — bot can reach Kalshi\n"
-            f"Entertainment pool — % of markets that match actor/movie keywords\n"
-            f"Close date readable — bot can parse when the sample market ends\n"
-            f"Search works — % of a sample search that returned results\n"
-            f"Pick builds — bot can turn a market into a recommendation\n"
-            f"Discovery — last scan finished without error\n"
-            f"Progress — closed scored alerts toward the 50 goal||\n"
+            f"🔑 Key\n"
+            f"Tap the button below for definitions."
         )
-        await update.message.reply_text(text)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔑 Show key", callback_data="test:key")]])
+        await update.message.reply_text(text, reply_markup=kb)
     except Exception as e:
         logger.error(f"test_cmd failed: {e}")
         try:
@@ -1457,6 +1452,18 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "clear:no":
         await query.message.reply_text("Cancelled")
+
+    elif data == "test:key":
+        await query.message.reply_text(
+            "🔑 Key\n\n"
+            "API connection — bot can reach Kalshi\n"
+            "Entertainment pool — % of markets that match actor/movie keywords\n"
+            "Close date readable — bot can parse when the sample market ends\n"
+            "Search works — % of a sample search that returned results\n"
+            "Pick builds — bot can turn a market into a recommendation\n"
+            "Discovery — last scan finished without error\n"
+            "Progress — closed scored alerts toward the 50 goal"
+        )
 
     elif data == "menu:picks":
         await send_picks(cid, context)
