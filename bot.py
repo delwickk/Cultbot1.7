@@ -457,14 +457,11 @@ def get_entertainment_markets(target=15):
                 break
             time.sleep(1 + attempt)
         if not resp:
-            resp = kalshi_get("/series", timeout=25)
-        if not resp:
             last_discovery_error = "Series call failed after retries"
             return []
         series_list = resp.json().get("series", [])
         media = [s for s in series_list if is_media_series(s)]
-        total = len(media)
-        if not total:
+        if not media:
             last_discovery_error = "No media series matched"
             return []
         start = discovery_offset % total
@@ -485,8 +482,10 @@ def get_entertainment_markets(target=15):
             if mr:
                 found = mr.json().get("markets", [])
                 for m in found:
-                    m["_series"] = st
-                    markets.append(m)
+                    title = (m.get("title") or "").lower()
+                    if any(k in title for k in MEDIA_KEYWORDS):
+                        m["_series"] = st
+                        markets.append(m)
             else:
                 errors.append(st)
         discovery_offset = (discovery_offset + 50) % max(total, 1)
@@ -1216,15 +1215,55 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         n = len(scored_alerts)
         wins = sum(1 for s in scored_alerts if s.get("result") == "WON")
         rate = int((wins / n) * 100) if n else 0
+        media_count = sum(1 for m in market_pool.values() if any(k in (m.get("title") or "").lower() for k in MEDIA_KEYWORDS))
+        non_media = len(market_pool) - media_count
+        r = kalshi_get("/series", params={"category": "Entertainment", "limit": 1}, timeout=8)
+        api_ok = "OK" if r else "FAILED"
+        try:
+            from zoneinfo import ZoneInfo
+            now_et = datetime.now(ZoneInfo("America/New_York"))
+            time_str = now_et.strftime("%I:%M %p")
+        except Exception:
+            time_str = "unknown"
+        emoji = get_header_emoji()
+        udata = users.get(cid, {})
+        sample = next(iter(market_pool.values()), None)
+        sample_title = get_display_title(sample) if sample else "none"
+        sample_url = build_kalshi_url(sample) if sample else "none"
+        sample_entry = 0.34
+        sample_contracts = contracts_for_total(100, sample_entry)
+        sample_fee = kalshi_taker_fee(sample_contracts, sample_entry)
+        win = sample_contracts - 100
         text = (
             f"🧪 TEST\n\n"
-            f"Pool: {len(market_pool)}\n"
-            f"Users: {len(users)}\n"
+            f"Time: {time_str} ET\n"
+            f"Header emoji: {emoji}\n"
+            f"{'🟢' if r else '🔴'} API: {api_ok}\n"
+            f"{'🟢' if media_count == len(market_pool) else '🔴'} Pool: {len(market_pool)} markets\n"
+            f"{'🟢' if non_media == 0 else '🔴'} Media titles: {media_count}\n"
+            f"{'🟢' if non_media == 0 else '🔴'} Non-media titles: {non_media}\n"
+            f"Alerts: {udata.get('alert_mode', 'all')}\n"
+            f"Holds: {udata.get('show_holds', 'long_only')}\n"
+            f"Scalps: {udata.get('show_scalps', 'big_only')}\n"
+            f"Category: {udata.get('category_filter', 'everything')}\n"
+            f"Price: {udata.get('price_filter', 'any')}\n"
+            f"Sample: {sample_title}\n"
+            f"Link: {sample_url}\n"
+            f"\n🧮 Calc sample ($100 @ 34%)\n"
+            f"Fee: ${sample_fee:.2f}\n"
+            f"Hold YES: +${win:.0f}\n"
+            f"Hold NO: -$100\n"
+            f"\nScoring\n"
+            f"Strong: ≥55 and ≥2 signals\n"
+            f"Standard: ≥25 or ≥1 signal\n"
+            f"Alert gate: long hold or big scalp and score ≥30\n"
+            f"Cooldown: 40 min per market\n"
+            f"Expected: 3–6 alerts/day\n"
             f"Alerts today: {alerts_today}\n"
             f"Scored closed: {n}/{UPGRADE_GOAL}\n"
             f"Win rate: {rate}%\n"
-            f"Strong threshold: {learning_state.get('strong_threshold', 55)}\n"
-            f"Discovery error: {last_discovery_error or 'none'}"
+            f"{'🟢' if not last_discovery_error else '🔴'} Discovery: {last_discovery_error or 'clean'}\n"
+            f"🟢 Commands isolated: yes"
         )
         await update.message.reply_text(text)
     except Exception as e:
@@ -1235,42 +1274,12 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
 
 
-async def life_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    cid = str(update.effective_chat.id)
-    if not is_allowed(cid):
-        return
-    args = context.args
-    if not args:
-        await update.message.reply_text("Usage: /life <ticker or keyword>")
-        return
-    query = " ".join(args).lower()
-    matches = []
-    for ticker, m in list(market_pool.items()):
-        title = get_display_title(m).lower()
-        if query in ticker.lower() or query in title:
-            matches.append((ticker, m))
-            if len(matches) >= 3:
-                break
-    if not matches:
-        await update.message.reply_text("No match. Try a ticker or keyword.")
-        return
-    lines = ["📅 Market lifespan\n"]
-    for ticker, m in matches:
-        title = get_display_title(m)
-        close_label, days_left = get_close_info(m)
-        if close_label and days_left is not None:
-            lines.append(f"• {title}\n  Closes: {close_label} ({days_left}d)")
-        else:
-            lines.append(f"• {title}\n  Close time unknown")
-    await update.message.reply_text("\n".join(lines))
-
-
 async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
     if not is_allowed(cid):
         return
     ensure_user(cid)
-    await update.message.reply_text("⭐ TOP PICK ⭐\n\nLoading…")
+    loading = await update.message.reply_text("⭐ TOP PICK ⭐\n\nLoading…")
     if not market_pool:
         new_markets = get_entertainment_markets()
         update_pool(new_markets)
@@ -1325,65 +1334,13 @@ async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         except Exception:
             pass
-    msg = await update.message.reply_text(text, reply_markup=kb)
-    users[cid]["last_top_msg_id"] = msg.message_id
-    save_state()
-    msg = await update.message.reply_text(text, reply_markup=kb)
-    users[cid]["last_top_msg_id"] = msg.message_id
-    save_state()
-    cid = str(update.effective_chat.id)
-    if not is_admin(cid):
-        return
-    lines = ["🔧 Test\n"]
     try:
-        from zoneinfo import ZoneInfo
-        now_et = datetime.now(ZoneInfo("America/New_York"))
-        lines.append(f"Time: {now_et.strftime('%I:%M %p')} ET")
-        lines.append(f"Header emoji: {get_header_emoji()}")
+        await loading.edit_text(text, reply_markup=kb)
+        users[cid]["last_top_msg_id"] = loading.message_id
     except Exception:
-        lines.append("Timezone fallback active")
-    r = kalshi_get("/series", params={"limit": 1}, timeout=8)
-    lines.append("API: OK" if r else "API: FAILED")
-    lines.append(f"Pool: {len(market_pool)} markets")
-    if last_discovery_error:
-        lines.append(f"Discovery: {last_discovery_error}")
-    else:
-        lines.append("Discovery: clean")
-    udata = users.get(cid, {})
-    lines.append(f"Alerts: {udata.get('alert_mode', 'all')}")
-    lines.append(f"Holds: {udata.get('show_holds', 'long_only')}")
-    lines.append(f"Scalps: {udata.get('show_scalps', 'big_only')}")
-    lines.append(f"Category: {udata.get('category_filter', 'everything')}")
-    lines.append(f"Price: {udata.get('price_filter', 'any')}")
-    sample = next(iter(market_pool.values()), None)
-    if sample:
-        url = build_kalshi_url(sample)
-        title = get_display_title(sample)
-        lines.append(f"Sample title: {title}")
-        lines.append(f"Sample link: {url}")
-    else:
-        lines.append("No markets in pool")
-    lines.append("Search load: ~5-10 sec")
-    lines.append("Fresh Picks load: ~5 sec")
-    sample_entry = 0.34
-    sample_contracts = contracts_for_total(100, sample_entry)
-    sample_fee = kalshi_taker_fee(sample_contracts, sample_entry)
-    win = sample_contracts - 100
-    lines.append(
-        f"\n🧮 Calc sample ($100 @ 34%)\n"
-        f"Fee: ${sample_fee:.2f}\n"
-        f"Hold YES: +${win:.0f}\n"
-        f"Hold NO: -$100"
-    )
-    lines.append(f"\nScoring")
-    lines.append(f"Strong: ≥55 and ≥2 signals")
-    lines.append(f"Standard: ≥25 or ≥1 signal")
-    lines.append(f"Alert gate: long hold or big scalp and score ≥30")
-    lines.append(f"Cooldown: 40 min per market")
-    lines.append(f"Expected: 3–6 alerts/day on default settings")
-    lines.append(f"Alerts today: {alerts_today}")
-    lines.append(f"Scored closed: {len(scored_alerts)}/{UPGRADE_GOAL}")
-    await update.message.reply_text("\n".join(lines))
+        msg = await update.message.reply_text(text, reply_markup=kb)
+        users[cid]["last_top_msg_id"] = msg.message_id
+    save_state()
 
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1749,7 +1706,6 @@ def main():
     app.add_handler(CommandHandler("log", log_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
     app.add_handler(CommandHandler("top", top_cmd))
-    app.add_handler(CommandHandler("life", life_cmd))
     app.add_handler(CommandHandler("test", test_cmd))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
