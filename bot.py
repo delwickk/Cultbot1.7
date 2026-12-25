@@ -42,6 +42,8 @@ MEDIA_KEYWORDS = [
 
 users: Dict[str, dict] = {}
 price_history: Dict[str, List[Tuple[datetime, float]]] = {}
+kalshi_status = "unknown"
+last_status_check = None
 last_alert_time: Dict[str, datetime] = {}
 seen_tickers: Set[str] = set()
 market_pool: Dict[str, dict] = {}
@@ -55,6 +57,7 @@ ticker_titles: Dict[str, str] = {}
 discovery_offset = 0
 alerts_today = 0
 last_alert_day = None
+user_alert_counts: Dict[str, List[datetime]] = {}
 MAX_POOL = 80
 UPGRADE_GOAL = 50
 LAUNCH_GOAL = 30
@@ -105,7 +108,16 @@ def load_state():
         scored_alerts = data.get("scored_alerts", [])
         discovery_offset = int(data.get("discovery_offset", 0))
         ticker_titles = data.get("ticker_titles", {})
-        logger.info(f"State loaded ({len(users)} users)")
+        pool = data.get("market_pool", {})
+        if pool:
+            market_pool.update(pool)
+        hist = data.get("price_history", {})
+        for k, v in hist.items():
+            try:
+                price_history[k] = [(datetime.fromisoformat(t), p) for t, p in v]
+            except Exception:
+                pass
+        logger.info(f"State loaded ({len(users)} users, {len(market_pool)} markets)")
     except Exception as e:
         logger.error(f"Load failed: {e}")
 
@@ -132,6 +144,8 @@ def save_state():
             "scored_alerts": scored_alerts[-200:],
             "discovery_offset": discovery_offset,
             "ticker_titles": ticker_titles,
+            "market_pool": {k: v for k, v in list(market_pool.items())[:30]},
+            "price_history": {k: [(t.isoformat(), p) for t, p in v[-5:]] for k, v in list(price_history.items())[:20]},
         }
         STATE_FILE.write_text(json.dumps(data))
     except Exception as e:
@@ -210,18 +224,26 @@ def get_header_emoji():
 def kalshi_get(path, params=None, timeout=20):
     last_err = None
     for base in (KALSHI_BASE, KALSHI_BASE_FALLBACK):
-        try:
-            r = requests.get(f"{base}{path}", params=params, timeout=timeout)
-            if r.status_code == 200:
-                return r
-            last_err = f"{r.status_code}"
-            logger.warning(f"API {r.status_code} on {path}")
-        except requests.Timeout:
-            last_err = "timeout"
-            logger.warning(f"API timeout on {path}")
-        except Exception as e:
-            last_err = str(e)
-            logger.warning(f"API error on {path}: {e}")
+        for attempt in range(3):
+            try:
+                r = requests.get(f"{base}{path}", params=params, timeout=timeout)
+                if r.status_code == 200:
+                    return r
+                if r.status_code == 429:
+                    time.sleep(2 + attempt * 2)
+                    continue
+                last_err = f"{r.status_code}"
+                logger.warning(f"API {r.status_code} on {path}")
+            except requests.Timeout:
+                last_err = "timeout"
+                logger.warning(f"API timeout on {path}")
+                time.sleep(0.5 + attempt)
+            except Exception as e:
+                last_err = str(e)
+                logger.warning(f"API error on {path}: {e}")
+                time.sleep(0.5 + attempt)
+    logger.warning(f"Kalshi GET {path} failed: {last_err}")
+    return None
     logger.warning(f"API failed on {path}: {last_err}")
     return None
 
@@ -322,6 +344,9 @@ def get_strength(score: int, signals: int) -> str:
 # - Full candle backtest on every market
 # - Trailing stop automation
 # - Multi-user subscription billing
+# - Price arrow on picks (↑/↓ since last view)
+# - Digest summary line on /top
+# - Persistent state outside /tmp (survives full rebuild)
 # - Price arrow on picks (↑/↓ since last view)
 # - Digest summary line on /top
 # - Snooze button (pause alerts 2 hours)
@@ -460,6 +485,7 @@ def alert_eligible(pick: dict, udata: dict) -> bool:
     return False
 
 
+# --- Discovery: Entertainment series with keyword fallback ---
 def get_entertainment_markets(target=15):
     global discovery_offset, last_discovery_error
     markets = []
@@ -473,6 +499,22 @@ def get_entertainment_markets(target=15):
             time.sleep(1 + attempt)
         if not resp:
             last_discovery_error = "Series call failed after retries"
+            fallback_words = ["actor", "oscar", "vogue", "movie", "film", "award"]
+            for word in fallback_words:
+                try:
+                    found = search_markets(word, limit=5)
+                    for m in found:
+                        if m.get("ticker") and m["ticker"] not in [x.get("ticker") for x in markets]:
+                            markets.append(m)
+                            if len(markets) >= target:
+                                break
+                    if len(markets) >= target:
+                        break
+                except Exception:
+                    continue
+            if markets:
+                last_discovery_error = ""
+                return markets[:target]
             return []
         series_list = resp.json().get("series", [])
         media = [s for s in series_list if is_media_series(s)]
@@ -655,6 +697,7 @@ def get_extra_signals(ticker: str) -> dict:
     return out
 
 
+# --- Scoring and pick classification ---
 def make_pick(ticker, title, price, moves, volume, is_new, spread=0.05, vol_ratio=1.0, days_left=None, extra=None) -> dict:
     score = 0
     signals = 0
@@ -828,6 +871,7 @@ def menu_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
+# --- Settings keyboard with grouped rows ---
 def settings_keyboard(udata: dict) -> InlineKeyboardMarkup:
     busy = udata.get("mode", "busy") == "busy"
     mode = udata.get("alert_mode", "all")
@@ -890,6 +934,7 @@ def build_alert_keyboard(ticker: str, market: dict) -> InlineKeyboardMarkup:
     ]])
 
 
+# --- Alert loop: score, filter, send with caps and status checks ---
 async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
     global alerts_today, last_alert_day
     logger.info(f"=== Check | pool {len(market_pool)} ===")
@@ -907,6 +952,17 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
             last_alert_day = now.date()
 
         if len(market_pool) < 5:
+            status = check_kalshi_status()
+            if status == "down":
+                for cid in users:
+                    try:
+                        await context.bot.send_message(cid, "⚠️ Kalshi appears down. Picks may be delayed. Checking again in 15 min.")
+                    except Exception:
+                        pass
+                await asyncio.sleep(900)
+                status = check_kalshi_status()
+                if status == "down":
+                    return
             new_markets = get_entertainment_markets(20)
             update_pool(new_markets)
             logger.info(f"Pool after discovery: {len(market_pool)}")
@@ -1006,11 +1062,27 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
             for cid in list(users.keys()):
                 try:
                     udata = users[cid]
+                    now_ts = datetime.now(timezone.utc)
+                    recent = [t for t in user_alert_counts.get(cid, []) if now_ts - t < timedelta(hours=1)]
+                    if len(recent) >= 6:
+                        continue
                     eligible = [p for p in to_send if alert_eligible(p, udata)]
                     if not eligible:
                         continue
+                    still_open = []
+                    for p in eligible:
+                        m = refresh_market(p["ticker"])
+                        if m and m.get("status") == "open":
+                            still_open.append(p)
+                    if not still_open:
+                        continue
                     await context.bot.send_message(cid, text, reply_markup=kb)
-                except Exception:
+                    user_alert_counts.setdefault(cid, []).append(now_ts)
+                    await asyncio.sleep(0.3)
+                except Exception as e:
+                    if "blocked" in str(e).lower() or "forbidden" in str(e).lower():
+                        users.pop(cid, None)
+                        logger.info(f"Removed blocked user {cid}")
                     pass
             for pick in to_send:
                 last_alert_time[pick["ticker"]] = now
