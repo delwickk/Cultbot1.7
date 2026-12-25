@@ -464,6 +464,7 @@ def get_entertainment_markets(target=15):
         if not media:
             last_discovery_error = "No media series matched"
             return []
+        total = len(media)
         start = discovery_offset % total
         checked = 0
         for s in media[start:start+100]:
