@@ -1270,6 +1270,7 @@ async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(cid):
         return
     ensure_user(cid)
+    await update.message.reply_text("⭐ TOP PICK ⭐\n\nLoading…")
     if not market_pool:
         new_markets = get_entertainment_markets()
         update_pool(new_markets)
