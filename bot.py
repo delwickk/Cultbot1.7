@@ -483,21 +483,35 @@ def get_entertainment_markets(target=15):
             if mr:
                 found = mr.json().get("markets", [])
                 for m in found:
-                    title = (m.get("title") or "").lower()
-                    if any(k in title for k in MEDIA_KEYWORDS) or is_media_series({"title": title, "ticker": st}) or "actor" in title or "movie" in title or "film" in title:
-                        m["_series"] = st
-                        if not m.get("close_time"):
-                            full = refresh_market(m.get("ticker"))
-                            if full:
-                                m.update(full)
-                        markets.append(m)
+                    m["_series"] = st
+                    if not m.get("close_time"):
+                        full = refresh_market(m.get("ticker"))
+                        if full:
+                            m.update(full)
+                    markets.append(m)
             else:
                 errors.append(st)
         discovery_offset = (discovery_offset + 20) % max(total, 1)
         if not markets and errors:
             last_discovery_error = f"Checked {checked} series, {len(errors)} failed"
         elif not markets:
-            last_discovery_error = f"Checked {checked} series, none had open markets"
+            fallback_words = ["actor", "oscar", "vogue", "movie", "film", "award", "cover", "premiere"]
+            for word in fallback_words:
+                try:
+                    found = search_markets(word, limit=5)
+                    for m in found:
+                        if m.get("ticker") and m["ticker"] not in [x.get("ticker") for x in markets]:
+                            markets.append(m)
+                            if len(markets) >= target:
+                                break
+                    if len(markets) >= target:
+                        break
+                except Exception:
+                    continue
+            if markets:
+                last_discovery_error = ""
+            else:
+                last_discovery_error = f"Checked {checked} series, none had open markets"
         else:
             last_discovery_error = ""
         logger.info(f"Discovery: {len(markets)} markets from {checked} series")
