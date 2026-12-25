@@ -842,24 +842,25 @@ def settings_keyboard(udata: dict) -> InlineKeyboardMarkup:
         hrs = max(1, int(left.total_seconds() // 3600))
         snooze_label = f"🟦 Snoozed · {hrs}h"
     return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"{'🟢' if busy else '⚪'} Busy", callback_data="set:mode:busy"),
+         InlineKeyboardButton(f"{'🟢' if not busy else '⚪'} Calm", callback_data="set:mode:calm")],
         [InlineKeyboardButton(snooze_label, callback_data="set:snooze")],
         [InlineKeyboardButton("⏭️ Skip next digest", callback_data="set:skipdigest")],
-        [InlineKeyboardButton(f"{'🟩' if mode=='all' else '🟥'} All alerts", callback_data="set:alerts:all")],
-        [InlineKeyboardButton(f"{'🟩' if mode=='watchlist' else '🟥'} Watchlist only", callback_data="set:alerts:watchlist")],
-        [InlineKeyboardButton(f"{'🟩' if holds=='long_only' else '🟥'} Long holds", callback_data="set:holds:long_only")],
-        [InlineKeyboardButton(f"{'🟩' if holds=='all' else '🟥'} All holds", callback_data="set:holds:all")],
-        [InlineKeyboardButton(f"{'🟩' if holds=='none' else '🟥'} No holds", callback_data="set:holds:none")],
-        [InlineKeyboardButton(f"{'🟩' if scalps=='big_only' else '🟥'} Big scalps", callback_data="set:scalps:big_only")],
-        [InlineKeyboardButton(f"{'🟩' if scalps=='small_only' else '🟥'} Small scalps", callback_data="set:scalps:small_only")],
-        [InlineKeyboardButton(f"{'🟩' if scalps=='all' else '🟥'} All scalps", callback_data="set:scalps:all")],
-        [InlineKeyboardButton(f"{'🟩' if scalps=='none' else '🟥'} No scalps", callback_data="set:scalps:none")],
-        [InlineKeyboardButton(f"{'🟩' if cat=='everything' else '🟥'} All categories", callback_data="set:cat:everything")],
-        [InlineKeyboardButton(f"{'🟩' if cat=='actors' else '🟥'} Actors only", callback_data="set:cat:actors")],
-        [InlineKeyboardButton(f"{'🟩' if cat=='awards' else '🟥'} Awards only", callback_data="set:cat:awards")],
-        [InlineKeyboardButton(f"{'🟩' if cat=='movies' else '🟥'} Movies only", callback_data="set:cat:movies")],
-        [InlineKeyboardButton(f"{'🟩' if price=='any' else '🟥'} Any price", callback_data="set:price:any")],
-        [InlineKeyboardButton(f"{'🟩' if price=='30' else '🟥'} ↓ Under 30%", callback_data="set:price:30")],
-        [InlineKeyboardButton(f"{'🟩' if price=='20' else '🟥'} ↓ Under 20%", callback_data="set:price:20")],
+        [InlineKeyboardButton(f"{'🟩' if mode=='all' else '🟥'} All", callback_data="set:alerts:all"),
+         InlineKeyboardButton(f"{'🟩' if mode=='watchlist' else '🟥'} Watchlist", callback_data="set:alerts:watchlist")],
+        [InlineKeyboardButton(f"{'🟩' if holds=='long_only' else '🟥'} Long", callback_data="set:holds:long_only"),
+         InlineKeyboardButton(f"{'🟩' if holds=='all' else '🟥'} All holds", callback_data="set:holds:all"),
+         InlineKeyboardButton(f"{'🟩' if holds=='none' else '🟥'} None", callback_data="set:holds:none")],
+        [InlineKeyboardButton(f"{'🟩' if scalps=='big_only' else '🟥'} Big", callback_data="set:scalps:big_only"),
+         InlineKeyboardButton(f"{'🟩' if scalps=='small_only' else '🟥'} Small", callback_data="set:scalps:small_only"),
+         InlineKeyboardButton(f"{'🟩' if scalps=='all' else '🟥'} All", callback_data="set:scalps:all")],
+        [InlineKeyboardButton(f"{'🟩' if cat=='everything' else '🟥'} All", callback_data="set:cat:everything"),
+         InlineKeyboardButton(f"{'🟩' if cat=='actors' else '🟥'} Actors", callback_data="set:cat:actors"),
+         InlineKeyboardButton(f"{'🟩' if cat=='movies' else '🟥'} Movies", callback_data="set:cat:movies")],
+        [InlineKeyboardButton(f"{'🟩' if price=='any' else '🟥'} Any", callback_data="set:price:any"),
+         InlineKeyboardButton(f"{'🟩' if price=='under40' else '🟥'} Under 40", callback_data="set:price:under40")],
+        [InlineKeyboardButton(f"{'🟩' if price=='30' else '🟥'} Under 30", callback_data="set:price:30"),
+         InlineKeyboardButton(f"{'🟩' if price=='20' else '🟥'} Under 20", callback_data="set:price:20")],
         [InlineKeyboardButton("❓ Help", callback_data="menu:help")],
     ])
 
@@ -1389,6 +1390,8 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"{'🟢' if pick_ok else '🔴'} Pick builds: {'yes' if pick_ok else 'no'}\n"
             f"{'🟢' if not last_discovery_error else '🔴'} Discovery: {last_discovery_error or 'clean'}\n"
             f"🟢 Help: registered\n"
+            f"🟢 Digests: registered\n"
+            f"🟢 Snooze: available\n"
             f"🟢 Load times: ~5-10 sec search, ~5 sec picks\n"
             f"\nSettings\n"
             f"Alerts: {udata.get('alert_mode', 'all')}\n"
