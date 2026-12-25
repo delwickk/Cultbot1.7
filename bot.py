@@ -467,7 +467,7 @@ def get_entertainment_markets(target=15):
         total = len(media)
         start = discovery_offset % total
         checked = 0
-        for s in media[start:start+100]:
+        for s in media[start:start+30]:
             if len(markets) >= target:
                 break
             checked += 1
@@ -493,7 +493,7 @@ def get_entertainment_markets(target=15):
                         markets.append(m)
             else:
                 errors.append(st)
-        discovery_offset = (discovery_offset + 50) % max(total, 1)
+        discovery_offset = (discovery_offset + 20) % max(total, 1)
         if not markets and errors:
             last_discovery_error = f"Checked {checked} series, {len(errors)} failed"
         elif not markets:
@@ -1288,14 +1288,14 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"{sample_title}\n"
             f"Closes: {close_label or 'unknown'} ({days_left}d)\n"
             f"\n─────────────\n"
-            f"🔑 Key\n"
-            f"API connection — bot can reach Kalshi\n"
+            f"🔑 Key (tap to expand)\n"
+            f"||API connection — bot can reach Kalshi\n"
             f"Entertainment pool — % of markets that match actor/movie keywords\n"
             f"Close date readable — bot can parse when the sample market ends\n"
             f"Search works — % of a sample search that returned results\n"
             f"Pick builds — bot can turn a market into a recommendation\n"
             f"Discovery — last scan finished without error\n"
-            f"Progress — closed scored alerts toward the 50 goal\n"
+            f"Progress — closed scored alerts toward the 50 goal||\n"
         )
         await update.message.reply_text(text)
     except Exception as e:
