@@ -187,9 +187,21 @@ def get_display_title(market: dict) -> str:
 def get_header_emoji():
     try:
         from zoneinfo import ZoneInfo
-        hour = datetime.now(ZoneInfo("America/New_York")).hour
+        now = datetime.now(ZoneInfo("America/New_York"))
+        hour = now.hour
+        month, day = now.month, now.day
     except Exception:
-        hour = (datetime.now(timezone.utc).hour - 5) % 24
+        now = datetime.now(timezone.utc)
+        hour = (now.hour - 5) % 24
+        month, day = now.month, now.day
+    holidays = {
+        (12, 24): ["🎄", "🎁"], (12, 25): ["🎄", "🎁"], (12, 26): ["🎄", "🎁"],
+        (12, 31): ["🥂", "🎊"], (1, 1): ["🥂", "🎊"],
+        (2, 14): ["💗", "💝"],
+        (10, 31): ["🎃", "🦇"],
+    }
+    if (month, day) in holidays:
+        return random.choice(holidays[(month, day)])
     if hour < 12:
         return random.choice(["🥞", "☕️", "🥓", "🍩"])
     return random.choice(["🍖", "🥩", "🦞", "🍞"])
@@ -310,6 +322,9 @@ def get_strength(score: int, signals: int) -> str:
 # - Full candle backtest on every market
 # - Trailing stop automation
 # - Multi-user subscription billing
+# - Price arrow on picks (↑/↓ since last view)
+# - Digest summary line on /top
+# - Snooze button (pause alerts 2 hours)
 # - Adaptive score weights from closed results
 # - Multi-timeframe consistency (5m vs 1h vs 4h)
 # - Dynamic cooldown by volatility
@@ -820,9 +835,15 @@ def settings_keyboard(udata: dict) -> InlineKeyboardMarkup:
     price = udata.get("price_filter", "any")
     holds = udata.get("show_holds", "long_only")
     scalps = udata.get("show_scalps", "big_only")
+    snoozed = udata.get("snooze_until") and datetime.fromisoformat(udata["snooze_until"]) > datetime.now(timezone.utc)
+    snooze_label = "🟥 Snooze"
+    if snoozed:
+        left = datetime.fromisoformat(udata["snooze_until"]) - datetime.now(timezone.utc)
+        hrs = max(1, int(left.total_seconds() // 3600))
+        snooze_label = f"🟦 Snoozed · {hrs}h"
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"{'🟢' if busy else '⚪'} Busy", callback_data="set:mode:busy"),
-         InlineKeyboardButton(f"{'🟢' if not busy else '⚪'} Calm", callback_data="set:mode:calm")],
+        [InlineKeyboardButton(snooze_label, callback_data="set:snooze")],
+        [InlineKeyboardButton("⏭️ Skip next digest", callback_data="set:skipdigest")],
         [InlineKeyboardButton(f"{'🟩' if mode=='all' else '🟥'} All alerts", callback_data="set:alerts:all")],
         [InlineKeyboardButton(f"{'🟩' if mode=='watchlist' else '🟥'} Watchlist only", callback_data="set:alerts:watchlist")],
         [InlineKeyboardButton(f"{'🟩' if holds=='long_only' else '🟥'} Long holds", callback_data="set:holds:long_only")],
@@ -845,8 +866,10 @@ def settings_keyboard(udata: dict) -> InlineKeyboardMarkup:
 
 def build_alert_text(pick: dict, close_label: Optional[str], days_left: Optional[int]) -> str:
     close_line = f"Closes: {close_label} ({days_left}d)\n" if close_label and days_left is not None else ""
+    note = "📈 Better move\n" if pick.get("note") == "better move" else ""
     return (
         f"{pick['emoji']} {pick['pick_type'].replace('_', ' ').title()}\n\n"
+        f"{note}"
         f"{pick['title']}\n\n"
         f"Current: {pick['price']:.0%}\n"
         f"{close_line}"
@@ -871,6 +894,13 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
     logger.info(f"=== Check | pool {len(market_pool)} ===")
     try:
         now = datetime.now(timezone.utc)
+        hour = (now.hour - 5) % 24
+        if hour >= 23 or hour < 7:
+            return
+        for cid, udata in users.items():
+            until = udata.get("snooze_until")
+            if until and datetime.fromisoformat(until) > now:
+                continue
         if last_alert_day != now.date():
             alerts_today = 0
             last_alert_day = now.date()
@@ -894,8 +924,15 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
             is_new = ticker not in seen_tickers
             seen_tickers.add(ticker)
 
-            if ticker in last_alert_time and now - last_alert_time[ticker] < timedelta(minutes=40):
-                continue
+            if ticker in last_alert_time:
+                last_time = last_alert_time[ticker]
+                last_price = price_history.get(ticker, [(None, price)])[-1][1] if price_history.get(ticker) else price
+                price_move = abs(price - last_price) / last_price if last_price else 0
+                threshold = 0.03 if price <= 0.25 else 0.05
+                if now - last_time < timedelta(minutes=40) and price_move < threshold:
+                    continue
+                if price_move >= threshold:
+                    pick["note"] = "better move"
 
             moves = {"1h": None}
             hist = price_history.get(ticker, [])
@@ -1101,7 +1138,7 @@ async def send_watchlist(chat_id: str, context):
     udata = users[chat_id]
     wl = udata.get("watchlist", set())
     if not wl:
-        await context.bot.send_message(chat_id, "🍿 WATCHLIST\n\nNo pins yet.")
+        await context.bot.send_message(chat_id, "🍿 WATCHLIST\n\nNo pins yet.\nTap 📌 on a pick to start.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🍃 Fresh Picks", callback_data="menu:picks")]]))
         return
     await context.bot.send_message(chat_id, "🍿 WATCHLIST\n")
     for ticker in list(wl)[:6]:
@@ -1152,6 +1189,64 @@ async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
     if not is_allowed(cid):
+        return
+    admin = is_admin(cid)
+    text = (
+        "❓ Help\n\n"
+        "What the bot does\n"
+        "Scans Kalshi entertainment markets and sends picks with a price, a target, and a reason.\n\n"
+        "Labels\n"
+        "• 🔐 Short hold — target in a range, not to resolution\n"
+        "• 🔐 Long hold — higher target, meant to ride longer\n"
+        "• 🔪 Big scalp — quick exit, tight stop\n"
+        "• 🥄 Small scalp — smaller move, tighter stop\n\n"
+        "Strength\n"
+        "• Strong — high score and multiple signals\n"
+        "• Standard — decent score or one signal\n"
+        "• Weak — low score\n\n"
+        "Why it picks\n"
+        "• Low / good price\n"
+        "• Price move (1h)\n"
+        "• Tight spread\n"
+        "• Vol 2.0x+ = volume spike (higher score)\n"
+        "• Vol 1.5x+ = elevated volume\n"
+        "• Closes in Xd = time left affects score\n\n"
+        "Buttons\n"
+        "• 📌 pin to watchlist\n"
+        "• 🧮 calculator (send a dollar amount)\n"
+        "• 📅 close date and days left\n"
+        "• 🔗 open on Kalshi\n\n"
+        "Settings\n"
+        "• Busy = all picks that pass filters\n"
+        "• Calm = strong picks only\n"
+        "• Holds / Scalps / Volume / Category / Price filters\n"
+        "• 🟥/🟦 Snooze — pause alerts for 2h, 6h, 12h, or 24h\n"
+        "• ⏭️ Skip next digest — skip the next picks-of-day or weekly best\n\n"
+        "Digests\n"
+        "• 📊 Picks of the day — every 6 hours, biggest movers\n"
+        "• 🏆 Weekly best — 9 AM and 6 PM, top pick of the week\n"
+        "• Tap 📊 Today or 🏆 Weekly on /top to pull the latest\n\n"
+        "Quick fixes\n"
+        "• No picks? Tap Fresh Picks\n"
+        "• Search empty? Try a shorter word\n"
+        "• Pins old? Open Watchlist and tap Refresh\n"
+        "• Stuck? Message the admin\n\n"
+    )
+    if admin:
+        text += (
+            "Admin\n"
+            "• /test — full status and debugger\n"
+            "• /log — performance log\n"
+            "• /stats — user and alert counts\n"
+            "• Add subscribers by having them message the bot\n\n"
+        )
+    text += "Not financial advice."
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🍃 Fresh Picks", callback_data="menu:picks")],
+        [InlineKeyboardButton("🔍 Search", callback_data="menu:search")],
+    ])
+    await update.message.reply_text(text, reply_markup=kb)
+    if not is_allowed(cid):
         await update.message.reply_text("No access.")
         return
     text = (
@@ -1182,7 +1277,13 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Settings\n"
         "• Busy = all picks that pass filters\n"
         "• Calm = strong picks only\n"
-        "• Holds / Scalps / Volume / Category / Price filters\n\n"
+        "• Holds / Scalps / Volume / Category / Price filters\n"
+        "• 🟥/🟦 Snooze — pause alerts for 2h, 6h, 12h, or 24h\n"
+        "• ⏭️ Skip next digest — skip the next picks-of-day or weekly best\n\n"
+        "Digests\n"
+        "• 📊 Picks of the day — every 6 hours, biggest movers\n"
+        "• 🏆 Weekly best — 9 AM and 6 PM, top pick of the week\n"
+        "• Tap 📊 Today or 🏆 Weekly on /top to pull the latest\n\n"
         "Quick fixes\n"
         "• No picks? Tap Fresh Picks\n"
         "• Search empty? Try a shorter word\n"
@@ -1357,12 +1458,16 @@ async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Strength: {best['strength']}\n"
         f"Why: {' • '.join(best['reasons'])}"
     )
-    kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("📍", callback_data=f"pin:{best['ticker']}"),
-        InlineKeyboardButton("🧮", callback_data=f"calc:{best['ticker']}"),
-        InlineKeyboardButton("⌚", callback_data=f"life:{best['ticker']}"),
-        InlineKeyboardButton("🔗", url=build_kalshi_url(best.get("market", {}))),
-    ]])
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📍", callback_data=f"pin:{best['ticker']}"),
+            InlineKeyboardButton("🧮", callback_data=f"calc:{best['ticker']}"),
+            InlineKeyboardButton("⌚", callback_data=f"life:{best['ticker']}"),
+            InlineKeyboardButton("🔗", url=build_kalshi_url(best.get("market", {}))),
+        ],
+        [InlineKeyboardButton("📊 Today", callback_data="digest:day"),
+         InlineKeyboardButton("🏆 Weekly", callback_data="digest:week")],
+    ])
     last_id = users[cid].get("last_top_msg_id")
     if last_id:
         try:
@@ -1399,7 +1504,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if price:
             users[cid]["pin_entries"][ticker] = price
         save_state()
-        await query.message.reply_text("You’ll get updates on this pick")
+        await query.answer("📌 Pinned", show_alert=False)
 
     elif data.startswith("unpin:"):
         ticker = data.split(":", 1)[1]
@@ -1479,6 +1584,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Progress — closed scored alerts toward the 50 goal"
         )
 
+    elif data == "digest:day":
+        await picks_of_day(context)
+        await query.answer("Sent")
+    elif data == "digest:week":
+        await weekly_best(context)
+        await query.answer("Sent")
+
     elif data == "menu:picks":
         await send_picks(cid, context)
     elif data == "menu:watch":
@@ -1500,6 +1612,32 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Not financial advice."
         )
         await query.message.reply_text(text, reply_markup=menu_keyboard())
+
+    elif data == "set:skipdigest":
+        users[cid]["skip_next_digest"] = True
+        save_state()
+        await query.answer("Next digest skipped")
+
+    elif data == "set:snooze":
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("2 hours", callback_data="snooze:2"),
+             InlineKeyboardButton("6 hours", callback_data="snooze:6")],
+            [InlineKeyboardButton("12 hours", callback_data="snooze:12"),
+             InlineKeyboardButton("24 hours", callback_data="snooze:24")],
+            [InlineKeyboardButton("Clear snooze", callback_data="snooze:0")],
+        ])
+        await query.message.reply_text("😴 Snooze alerts", reply_markup=kb)
+
+    elif data.startswith("snooze:"):
+        hours = int(data.split(":")[1])
+        if hours == 0:
+            users[cid].pop("snooze_until", None)
+            await query.answer("Snooze cleared")
+        else:
+            users[cid]["snooze_until"] = (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()
+            await query.answer(f"Snoozed {hours}h")
+        save_state()
+        await query.message.edit_reply_markup(reply_markup=settings_keyboard(users[cid]))
 
     elif data.startswith("set:"):
         if data == "set:all":
@@ -1706,6 +1844,79 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
 
 
+async def picks_of_day(context: ContextTypes.DEFAULT_TYPE = None):
+    try:
+        for cid, udata in users.items():
+            if udata.get("skip_next_digest"):
+                udata["skip_next_digest"] = False
+                save_state()
+                return
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(hours=6)
+        recent = []
+        for ticker, hist in price_history.items():
+            moves = [(t, p) for t, p in hist if t >= cutoff]
+            if len(moves) < 2:
+                continue
+            start_p = moves[0][1]
+            end_p = moves[-1][1]
+            if start_p <= 0:
+                continue
+            move_pct = ((end_p - start_p) / start_p) * 100
+            if abs(move_pct) < 3:
+                continue
+            m = market_pool.get(ticker, {})
+            title = get_display_title(m) or ticker
+            recent.append((abs(move_pct), title, end_p, move_pct, moves[-1][0]))
+        recent.sort(key=lambda x: -x[0])
+        if not recent:
+            return
+        lines = ["📊 PICKS OF THE DAY 📊\n"]
+        for _, title, price, move, ts in recent[:3]:
+            tstr = ts.strftime("%I:%M %p")
+            lines.append(f"• {title}\n  Current: {price:.0%} · {move:+.0f}% at {tstr}")
+        await context.bot.send_message(OWNER_CHAT_ID, "\n".join(lines))
+    except Exception as e:
+        logger.error(f"Picks of day failed: {e}")
+
+
+async def weekly_best(context: ContextTypes.DEFAULT_TYPE = None):
+    try:
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=7)
+        best = None
+        best_score = -1
+        for ticker, m in list(market_pool.items()):
+            price = get_market_price(m)
+            if price is None:
+                continue
+            hist = price_history.get(ticker, [])
+            week_moves = [(t, p) for t, p in hist if t >= cutoff]
+            move_pct = 0
+            if len(week_moves) >= 2 and week_moves[0][1] > 0:
+                move_pct = ((week_moves[-1][1] - week_moves[0][1]) / week_moves[0][1]) * 100
+            title = get_display_title(m)
+            pick = make_pick(ticker, title, price, {"1h": move_pct}, 0, False)
+            score = pick["score"] + abs(move_pct)
+            if score > best_score:
+                best_score = score
+                best = (title, price, move_pct, pick)
+        if not best:
+            return
+        title, price, move, pick = best
+        text = (
+            f"🏆 WEEKLY BEST 🏆\n\n"
+            f"{title}\n\n"
+            f"Current: {price:.0%}\n"
+            f"Week move: {move:+.0f}%\n"
+            f"→ {pick['action']}\n"
+            f"Why: {' • '.join(pick['reasons'])}"
+        )
+        await context.bot.send_message(OWNER_CHAT_ID, text)
+    except Exception as e:
+        logger.error(f"Weekly best failed: {e}")
+
+
 async def daily_analysis(context: ContextTypes.DEFAULT_TYPE):
     if not OWNER_CHAT_ID:
         return
@@ -1765,6 +1976,9 @@ def main():
 
     app.job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=20)
     app.job_queue.run_daily(daily_analysis, time=datetime.strptime("09:00", "%H:%M").time(), days=(0,1,2,3,4,5,6))
+    app.job_queue.run_repeating(picks_of_day, interval=6 * 3600, first=60)
+    app.job_queue.run_daily(weekly_best, time=datetime.strptime("09:00", "%H:%M").time(), days=(0,1,2,3,4,5,6))
+    app.job_queue.run_daily(weekly_best, time=datetime.strptime("18:00", "%H:%M").time(), days=(0,1,2,3,4,5,6))
     logger.info("Culture Bot v5.0 started")
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
