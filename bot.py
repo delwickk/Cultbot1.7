@@ -1,6 +1,6 @@
 """
-Kalshi Culture Bot v5.0
-Clean Telegram layout, corrected calculator, single /test
+Kalshi Culture Bot v5.1
+Quality-gated picks, watchlist price alerts, self-check /test
 """
 
 import os
@@ -11,6 +11,9 @@ import re
 import random
 import math
 import time
+import hashlib
+from collections import deque
+from datetime import time as clock
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Tuple, Set, Optional
 from pathlib import Path
@@ -29,7 +32,8 @@ CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_MINUTES", "15"))
 
 KALSHI_BASE = "https://external-api.kalshi.com/trade-api/v2"
 KALSHI_BASE_FALLBACK = "https://api.elections.kalshi.com/trade-api/v2"
-STATE_FILE = Path("/tmp/bot_state.json")
+STATE_FILE = Path(os.getenv("STATE_FILE") or Path(__file__).with_name("bot_state.json"))
+OLD_STATE_FILE = Path("/tmp/bot_state.json")
 
 MEDIA_KEYWORDS = [
     "actor", "actress", "oscar", "academy", "award", "best actor", "best actress",
@@ -59,7 +63,7 @@ alerts_today = 0
 last_alert_day = None
 user_alert_counts: Dict[str, List[datetime]] = {}
 empty_scan_count = 0
-MAX_POOL = 80
+MAX_POOL = 300
 UPGRADE_GOAL = 50
 LAUNCH_GOAL = 30
 LAUNCH_HIT_RATE = 0.55
@@ -82,75 +86,102 @@ handler = logging.StreamHandler()
 handler.setFormatter(JsonFormatter())
 logging.basicConfig(handlers=[handler], level=logging.INFO)
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)  # its URLs contain the bot token
+
+# Quality bar for anything the bot RECOMMENDS (search + watchlist still show everything)
+MIN_PICK_PRICE = float(os.getenv("MIN_PICK_PRICE", "0.08"))
+MAX_PICK_PRICE = float(os.getenv("MAX_PICK_PRICE", "0.90"))
+MAX_SPREAD = float(os.getenv("MAX_SPREAD", "0.05"))
+MIN_VOLUME_24H = float(os.getenv("MIN_VOLUME_24H", "100"))
+MIN_OPEN_INTEREST = float(os.getenv("MIN_OPEN_INTEREST", "250"))
+MAX_DAYS_OUT = int(os.getenv("MAX_DAYS_OUT", "400"))
+RELEASED_LONGSHOT = 0.20
+# Films already in theaters: cheap "will X appear" contracts on these are skipped
+RELEASED_TITLES = {"doomsday": "2026-12-18"}
+WATCH_MOVE_POINTS = float(os.getenv("WATCH_MOVE_POINTS", "3"))
+WATCH_INTERVAL_MINUTES = int(os.getenv("WATCH_INTERVAL_MINUTES", "5"))
+QUIET_START, QUIET_END = 23, 7  # Eastern time
+CALLBACK_PREFIXES = ("pin:", "unpin:", "bot:", "custom:", "preset:", "manual:", "calc:", "proof:", "life:",
+                     "refresh:", "clear:", "test:", "digest:", "menu:", "set:", "snooze:", "help:")
+series_cache: Dict[str, dict] = {}
+ticker_ids: Dict[str, str] = {}
+job_runs: Dict[str, str] = {}
+recent_errors = deque(maxlen=10)
+last_discovery_at = 0.0
+outage_notified = False
+series_counts: Dict[str, int] = {}
+HOLD_DAYS = {"scalp": 2, "short_hold": 7, "long_hold": 30}  # then graded on net return
+LEARN_WINDOW = 100       # only recent results teach, so old patterns can recover
+MIN_LEARN_SAMPLE = 8     # results needed before a trait changes scores
+MIN_BLOCK_SAMPLE = 10    # results needed before a setup is blocked
+REPICK_DAYS = 7          # a market that just lost stays off the list
+recommended: Dict[str, dict] = {}  # why each pick was last recommended
+# type: (target gain, max loss in price, max loss as share of entry)
+STOP_RULES = {"scalp": (0.10, 0.08, 0.25), "short_hold": (0.20, 0.12, 0.35), "long_hold": (0.30, 0.15, 0.50)}
+
+
+class ErrorMemory(logging.Handler):
+    """Keeps the latest errors so /test can show them."""
+    def emit(self, record):
+        recent_errors.append(f"{datetime.now(timezone.utc):%m-%d %H:%M} UTC {record.getMessage()[:120]}")
 
 
 def load_state():
-    global users, learning_state, scored_alerts, discovery_offset, ticker_titles
-    if not STATE_FILE.exists():
+    global users, learning_state, scored_alerts, discovery_offset, ticker_titles, ticker_ids
+    source = STATE_FILE if STATE_FILE.exists() else OLD_STATE_FILE
+    if not source.exists():
         return
     try:
-        data = json.loads(STATE_FILE.read_text())
-        raw = data.get("users", {})
+        data = json.loads(source.read_text())
         users = {}
-        for cid, u in raw.items():
-            users[cid] = {
-                "watchlist": set(u.get("watchlist", [])),
-                "alert_mode": u.get("alert_mode", "all"),
-                "category_filter": u.get("category_filter", "everything"),
-                "price_filter": u.get("price_filter", "any"),
-                "show_holds": u.get("show_holds", "long_only"),
-                "show_scalps": u.get("show_scalps", "big_only"),
-                "custom_targets": u.get("custom_targets", {}),
-                "pin_entries": u.get("pin_entries", {}),
-                "pending_custom": u.get("pending_custom"),
-                "pending_calc": u.get("pending_calc"),
-            }
-        learning_state = data.get("learning_state", learning_state)
+        for cid, u in data.get("users", {}).items():
+            ensure_user(cid)
+            users[cid].update(u)
+            users[cid]["watchlist"] = set(u.get("watchlist", []))
+        learning_state.update(data.get("learning_state", {}))
         scored_alerts = data.get("scored_alerts", [])
         discovery_offset = int(data.get("discovery_offset", 0))
         ticker_titles = data.get("ticker_titles", {})
-        pool = data.get("market_pool", {})
-        if pool:
-            market_pool.update(pool)
-        hist = data.get("price_history", {})
-        for k, v in hist.items():
+        ticker_ids = data.get("ticker_ids", {})
+        recommended.update(data.get("recommended", {}))
+        market_pool.update(data.get("market_pool", {}))
+        for k, v in data.get("price_history", {}).items():
             try:
                 price_history[k] = [(datetime.fromisoformat(t), p) for t, p in v]
-            except Exception:
+            except (TypeError, ValueError):
                 pass
         logger.info(f"State loaded ({len(users)} users, {len(market_pool)} markets)")
     except Exception as e:
         logger.error(f"Load failed: {e}")
 
 
-def save_state():
+def trim_results(results: List[dict]) -> List[dict]:
+    shadows = [r for r in results if r.get("shadow")][-100:]
+    real = [r for r in results if not r.get("shadow")][-200:]
+    keep = {id(r) for r in shadows + real}
+    return [r for r in results if id(r) in keep]
+
+
+def save_state() -> bool:
     try:
-        serial = {}
-        for cid, u in users.items():
-            serial[cid] = {
-                "watchlist": list(u.get("watchlist", [])),
-                "alert_mode": u.get("alert_mode", "all"),
-                "category_filter": u.get("category_filter", "everything"),
-                "price_filter": u.get("price_filter", "any"),
-                "show_holds": u.get("show_holds", "long_only"),
-                "show_scalps": u.get("show_scalps", "big_only"),
-                "custom_targets": u.get("custom_targets", {}),
-                "pin_entries": u.get("pin_entries", {}),
-                "pending_custom": u.get("pending_custom"),
-                "pending_calc": u.get("pending_calc"),
-            }
         data = {
-            "users": serial,
-            "learning_state": learning_state,
-            "scored_alerts": scored_alerts[-200:],
+            "users": {cid: {**u, "watchlist": list(u.get("watchlist", []))} for cid, u in users.items()},
+            "learning_state": {k: dict(v) if isinstance(v, dict) else v for k, v in list(learning_state.items())},
+            "scored_alerts": trim_results(scored_alerts),
             "discovery_offset": discovery_offset,
-            "ticker_titles": ticker_titles,
-            "market_pool": {k: v for k, v in list(market_pool.items())[:30]},
-            "price_history": {k: [(t.isoformat(), p) for t, p in v[-5:]] for k, v in list(price_history.items())[:20]},
+            "ticker_titles": dict(ticker_titles),
+            "ticker_ids": dict(ticker_ids),
+            "recommended": dict(list(recommended.items())[-300:]),
+            "market_pool": dict(list(market_pool.items())),
+            "price_history": {k: [(t.isoformat(), p) for t, p in v[-60:]] for k, v in list(price_history.items())},
         }
-        STATE_FILE.write_text(json.dumps(data))
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(STATE_FILE)  # atomic: a crash can't leave half a file
+        return True
     except Exception as e:
-        logger.warning(f"Save failed: {e}")
+        logger.error(f"Save failed: {e}")
+        return False
 
 
 def ensure_user(chat_id: str):
@@ -222,7 +253,7 @@ def get_header_emoji():
     return random.choice(["🍖", "🥩", "🦞", "🍞"])
 
 
-def kalshi_get(path, params=None, timeout=20):
+def kalshi_get(path, params=None, timeout=10):
     last_err = None
     for base in (KALSHI_BASE, KALSHI_BASE_FALLBACK):
         for attempt in range(3):
@@ -230,22 +261,20 @@ def kalshi_get(path, params=None, timeout=20):
                 r = requests.get(f"{base}{path}", params=params, timeout=timeout)
                 if r.status_code == 200:
                     return r
+                last_err = str(r.status_code)
                 if r.status_code == 429:
-                    time.sleep(2 + attempt * 2)
+                    time.sleep(1 + attempt * 2)
                     continue
-                last_err = f"{r.status_code}"
-                logger.warning(f"API {r.status_code} on {path}")
+                if 400 <= r.status_code < 500:
+                    logger.warning(f"API {r.status_code} on {path}")
+                    return None  # retrying a bad request can't help
             except requests.Timeout:
                 last_err = "timeout"
-                logger.warning(f"API timeout on {path}")
                 time.sleep(0.5 + attempt)
             except Exception as e:
                 last_err = str(e)
-                logger.warning(f"API error on {path}: {e}")
                 time.sleep(0.5 + attempt)
     logger.warning(f"Kalshi GET {path} failed: {last_err}")
-    return None
-    logger.warning(f"API failed on {path}: {last_err}")
     return None
 
 
@@ -317,7 +346,7 @@ def build_kalshi_url(market: dict) -> str:
 
 def detect_category(title: str, ticker: str) -> str:
     text = f"{title} {ticker}".lower()
-    if any(x in text for x in ["actor", "actress", "cast"]):
+    if any(x in text for x in ["actor", "actress", "cast", "role", "perform"]):
         return "actors"
     if any(x in text for x in ["oscar", "award", "nomination"]):
         return "awards"
@@ -361,19 +390,6 @@ def get_strength(score: int, signals: int) -> str:
 # - Faster pool updates with parallel fetches
 # - Memory-safe model loading for future sentiment
 
-POS_WORDS = {"good", "great", "excellent", "strong", "win", "hit", "positive", "love", "best", "success", "buzz", "hype", "nominated", "favorite"}
-NEG_WORDS = {"bad", "poor", "fail", "weak", "lose", "miss", "negative", "hate", "worst", "flop", "delay", "cancel", "controversy"}
-
-
-def simple_sentiment(text: str) -> float:
-    if not text:
-        return 0.0
-    words = set(re.findall(r"[a-z]+", text.lower()))
-    pos = len(words & POS_WORDS)
-    neg = len(words & NEG_WORDS)
-    if pos + neg == 0:
-        return 0.0
-    return (pos - neg) / (pos + neg)
 
 def get_pick_type(price: float, move_1h: Optional[float], is_strong: bool, spread: float = 1.0, vol_ratio: float = 1.0) -> Tuple[str, str]:
     move = abs(move_1h or 0)
@@ -400,7 +416,7 @@ def format_action(pick_type: str, price: float, emoji: str) -> str:
             return f"🔪 Scalp YES — enter under {pct+2}%, exit {pct+8}–{pct+12}%"
         return f"🥄 Scalp YES — enter under {pct+2}%, exit {pct+3}–{pct+6}%"
     if pick_type == "long_hold":
-        return f"🔐 Long hold YES — enter under {pct+3}%, target 70%+"
+        return f"🔐 Long hold YES — enter under {pct+3}%, target {min(90, pct+30)}%"
     return f"🔐 Short hold YES — enter under {pct+3}%, target {min(90, pct+15)}–{min(95, pct+25)}%"
 
 
@@ -415,15 +431,9 @@ def get_target_and_stop(pick: dict, custom: Optional[dict] = None) -> Tuple[floa
             stop = max(0.01, price - 0.12)
         return target, stop
     pick_type = pick.get("pick_type", "short_hold")
-    if pick_type == "scalp":
-        target = min(0.99, price + 0.10)
-        stop = max(0.01, price - 0.08)
-    elif pick_type == "long_hold":
-        target = 0.70
-        stop = max(0.01, price - 0.15)
-    else:
-        target = min(0.95, price + 0.20)
-        stop = max(0.01, price - 0.12)
+    gain, max_points, max_share = STOP_RULES.get(pick_type, STOP_RULES["short_hold"])
+    target = min(0.95, price + gain)
+    stop = max(0.01, price - min(max_points, price * max_share))
     return target, stop
 
 
@@ -448,6 +458,8 @@ def passes_filters(pick: dict, udata: dict) -> bool:
         return False
     pf = udata.get("price_filter", "any")
     price = pick.get("price") or 0
+    if pf == "under40" and price > 0.40:
+        return False
     if pf == "30" and price > 0.30:
         return False
     if pf == "20" and price > 0.20:
@@ -492,47 +504,52 @@ KNOWN_SERIES = [
     "KXPERFORMROLE", "KXSAGAWARDCAST", "KXOSCARCASTING",
 ]
 
-def get_entertainment_markets(target=15):
+def get_entertainment_markets(target=MAX_POOL):
     global last_discovery_error, empty_scan_count
     markets = []
     try:
         for st in KNOWN_SERIES:
-            if len(markets) >= target:
-                break
-            mr = kalshi_get("/markets", params={"series_ticker": st, "limit": 10}, timeout=10)
-            if mr:
-                for m in mr.json().get("markets", []):
-                    if m.get("status") in ("active", "open"):
-                        m["_series"] = st
-                        markets.append(m)
-                        if len(markets) >= target:
-                            break
-        if not markets:
+            mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 100})
+            found = [m for m in (mr.json().get("markets", []) if mr else []) if is_open(m)]
+            series_counts[st] = len(found) if mr else -1
+            for m in found:
+                m["_series"] = st
+            markets.extend(found)
+        if not markets:  # known series empty: look through other Entertainment series
+            r = kalshi_get("/series", params={"category": "Entertainment"}, timeout=20)
+            others = [x.get("ticker") for x in (r.json().get("series", []) if r else [])
+                      if is_media_series(x) and x.get("ticker") not in KNOWN_SERIES]
+            for st in others[:25]:
+                mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 100})
+                found = [m for m in (mr.json().get("markets", []) if mr else []) if is_open(m)]
+                if found:
+                    series_counts[st] = len(found)
+                for m in found:
+                    m["_series"] = st
+                markets.extend(found)
+        if markets:
+            last_discovery_error = ""
+        else:
             last_discovery_error = "No active entertainment markets found"
             empty_scan_count += 1
-        else:
-            last_discovery_error = ""
-        logger.info(f"Discovery: {len(markets)} markets from known series")
-        return markets[:target]
     except Exception as e:
         last_discovery_error = str(e)
         logger.error(f"Discovery error: {e}")
+    return markets[:target]
 
 
 def update_pool(markets):
-    added = 0
-    for m in markets:
+    for m in markets or []:
         t = m.get("ticker")
         if t:
-            if "_series" not in m:
-                m["_series"] = m.get("series_ticker") or ""
+            m.setdefault("_series", m.get("series_ticker") or "")
             market_pool[t] = m
             ticker_titles[t] = get_display_title(m)
-            added += 1
-    if len(market_pool) > MAX_POOL:
-        for k in list(market_pool.keys())[:-MAX_POOL]:
+    for k, m in list(market_pool.items()):
+        if m.get("status") and not is_open(m):
             market_pool.pop(k, None)
-    logger.info(f"Pool update: added {added}, total {len(market_pool)}")
+    for k in list(market_pool.keys())[:-MAX_POOL]:
+        market_pool.pop(k, None)
 
 
 def search_markets(query: str, limit=8):
@@ -612,31 +629,25 @@ def get_close_info(market: dict) -> Tuple[Optional[str], Optional[int]]:
 
 
 def get_extra_signals(ticker: str) -> dict:
-    out = {"oi": None, "imbalance": None, "yes_trades": None}
+    out = {"oi": None, "imbalance": None, "yes_trades": None, "depth": None}
     try:
-        r = kalshi_get(f"/markets/{ticker}", timeout=6)
-        if r:
-            m = r.json().get("market") or {}
-            oi = m.get("open_interest_fp") or m.get("open_interest")
-            if oi:
-                out["oi"] = float(oi)
-        ob = kalshi_get(f"/markets/{ticker}/orderbook", params={"depth": 3}, timeout=6)
+        ob = kalshi_get(f"/markets/{ticker}/orderbook", params={"depth": 5}, timeout=6)
         if ob:
             book = ob.json().get("orderbook_fp") or {}
-            yes = book.get("yes_dollars") or []
-            no = book.get("no_dollars") or []
-            yes_sz = sum(float(x.get("count_fp") or 0) for x in yes[:3])
-            no_sz = sum(float(x.get("count_fp") or 0) for x in no[:3])
-            total = yes_sz + no_sz
-            if total > 0:
-                out["imbalance"] = (yes_sz - no_sz) / total
+            # levels are [price, count] pairs, best bid last
+            yes_sz = sum(to_float(x[1]) for x in (book.get("yes_dollars") or [])[-3:])
+            no_sz = sum(to_float(x[1]) for x in (book.get("no_dollars") or [])[-3:])
+            out["depth"] = (yes_sz, no_sz)
+            if yes_sz + no_sz > 0:
+                out["imbalance"] = (yes_sz - no_sz) / (yes_sz + no_sz)
         tr = kalshi_get("/markets/trades", params={"ticker": ticker, "limit": 20}, timeout=6)
         if tr:
             trades = tr.json().get("trades") or []
-            yes_ct = sum(1 for t in trades if t.get("taker_outcome_side") == "yes")
-            out["yes_trades"] = yes_ct / max(len(trades), 1)
-    except Exception:
-        pass
+            if trades:
+                yes_ct = sum(1 for t in trades if (t.get("taker_outcome_side") or t.get("taker_side")) == "yes")
+                out["yes_trades"] = yes_ct / len(trades)
+    except Exception as e:
+        logger.warning(f"Signals failed for {ticker}: {e}")
     return out
 
 
@@ -663,11 +674,11 @@ def make_pick(ticker, title, price, moves, volume, is_new, spread=0.05, vol_rati
     if move >= 8:
         score += 22
         signals += 1
-        reasons.append(f"{move:.0f}% move")
+        reasons.append(f"{move:.0f}pt move")
     elif move >= 5:
         score += 14
         signals += 1
-        reasons.append(f"{move:.0f}% move")
+        reasons.append(f"{move:.0f}pt move")
     elif move >= 3:
         score += 6
         signals += 1
@@ -750,14 +761,6 @@ def make_pick(ticker, title, price, moves, volume, is_new, spread=0.05, vol_rati
         score += 4
         reasons.append("Yes flow")
 
-    sent = simple_sentiment(title)
-    if sent >= 0.3:
-        score += 6
-        reasons.append("Positive tone")
-    elif sent <= -0.3:
-        score -= 4
-        reasons.append("Negative tone")
-
     strength = get_strength(score, signals)
     is_strong = strength == "Strong"
     pick_type, emoji = get_pick_type(price, move_1h, is_strong, spread, vol_ratio)
@@ -778,27 +781,6 @@ def make_pick(ticker, title, price, moves, volume, is_new, spread=0.05, vol_rati
     }
 
 
-def pin_keyboard(market: dict) -> InlineKeyboardMarkup:
-    ticker = market.get("ticker", "")
-    url = build_kalshi_url(market)
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("📍+ WATCHLIST", callback_data=f"pin:{ticker}"),
-        InlineKeyboardButton("🧮", callback_data=f"calc:{ticker}"),
-        InlineKeyboardButton("🔗", url=url),
-    ]])
-
-
-def watchlist_keyboard(ticker: str, market: dict, has_custom: bool) -> InlineKeyboardMarkup:
-    url = build_kalshi_url(market)
-    switch = InlineKeyboardButton("Bot’s", callback_data=f"bot:{ticker}") if has_custom else InlineKeyboardButton("Custom", callback_data=f"custom:{ticker}")
-    return InlineKeyboardMarkup([[
-        switch,
-        InlineKeyboardButton("🧮", callback_data=f"calc:{ticker}"),
-        InlineKeyboardButton("🗑️", callback_data=f"unpin:{ticker}"),
-        InlineKeyboardButton("🔗", url=url),
-    ]])
-
-
 # Mobile notes:
 # - Keep button rows to 3–4 items max (Telegram wraps poorly past that on small screens).
 # - Prefer short labels or emoji-only buttons so they fit on one line.
@@ -808,49 +790,42 @@ def watchlist_keyboard(ticker: str, market: dict, has_custom: bool) -> InlineKey
 def menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🍃 Fresh Picks", callback_data="menu:picks"),
-         InlineKeyboardButton("🔍 Search", callback_data="menu:search")],
-        [InlineKeyboardButton("❓ Help", callback_data="menu:help"),
+         InlineKeyboardButton("🍿 Watchlist", callback_data="menu:watch")],
+        [InlineKeyboardButton("🔍 Search", callback_data="menu:search"),
          InlineKeyboardButton("⚙️ Settings", callback_data="menu:settings")],
+        [InlineKeyboardButton("❓ Help", callback_data="menu:help")],
     ])
 
 
 # --- Settings keyboard with grouped rows ---
 def settings_keyboard(udata: dict) -> InlineKeyboardMarkup:
+    def row(current, value, label, data):
+        return [InlineKeyboardButton(f"{'🟩' if current == value else '🟥'} {label}", callback_data=data)]
+
     busy = udata.get("mode", "busy") == "busy"
-    mode = udata.get("alert_mode", "all")
-    cat = udata.get("category_filter", "everything")
+    mode, holds = udata.get("alert_mode", "all"), udata.get("show_holds", "long_only")
+    scalps, cat = udata.get("show_scalps", "big_only"), udata.get("category_filter", "everything")
     price = udata.get("price_filter", "any")
-    holds = udata.get("show_holds", "long_only")
-    scalps = udata.get("show_scalps", "big_only")
-    snoozed = udata.get("snooze_until") and datetime.fromisoformat(udata["snooze_until"]) > datetime.now(timezone.utc)
-    snooze_label = "🟥 Snooze"
-    if snoozed:
+    snooze = "🟥 Snooze alerts"
+    if is_snoozed(udata):
         left = datetime.fromisoformat(udata["snooze_until"]) - datetime.now(timezone.utc)
-        hrs = max(1, int(left.total_seconds() // 3600))
-        snooze_label = f"🟦 Snoozed · {hrs}h"
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"{'🟢' if busy else '⚪'} Busy", callback_data="set:mode:busy"),
-         InlineKeyboardButton(f"{'🟢' if not busy else '⚪'} Calm", callback_data="set:mode:calm")],
-        [InlineKeyboardButton(snooze_label, callback_data="set:snooze")],
-        [InlineKeyboardButton("⏭️ Skip next digest", callback_data="set:skipdigest")],
-        [InlineKeyboardButton(f"{'🟩' if mode=='all' else '🟥'} All", callback_data="set:alerts:all"),
-         InlineKeyboardButton(f"{'🟩' if mode=='watchlist' else '🟥'} Watchlist", callback_data="set:alerts:watchlist")],
-        [InlineKeyboardButton(f"{'🟩' if holds=='long_only' else '🟥'} Long", callback_data="set:holds:long_only"),
-         InlineKeyboardButton(f"{'🟩' if holds=='all' else '🟥'} All holds", callback_data="set:holds:all"),
-         InlineKeyboardButton(f"{'🟩' if holds=='none' else '🟥'} None", callback_data="set:holds:none")],
-        [InlineKeyboardButton(f"{'🟩' if scalps=='big_only' else '🟥'} Big", callback_data="set:scalps:big_only"),
-         InlineKeyboardButton(f"{'🟩' if scalps=='small_only' else '🟥'} Small", callback_data="set:scalps:small_only"),
-         InlineKeyboardButton(f"{'🟩' if scalps=='all' else '🟥'} All", callback_data="set:scalps:all")],
-        [InlineKeyboardButton(f"{'🟩' if cat=='everything' else '🟥'} All", callback_data="set:cat:everything"),
-         InlineKeyboardButton(f"{'🟩' if cat=='actors' else '🟥'} Actors", callback_data="set:cat:actors")],
-        [InlineKeyboardButton(f"{'🟩' if cat=='movies' else '🟥'} Movies", callback_data="set:cat:movies"),
-         InlineKeyboardButton(f"{'🟩' if cat=='awards' else '🟥'} Awards", callback_data="set:cat:awards")],
-        [InlineKeyboardButton(f"{'🟩' if price=='any' else '🟥'} Any", callback_data="set:price:any"),
-         InlineKeyboardButton(f"{'🟩' if price=='under40' else '🟥'} Under 40", callback_data="set:price:under40")],
-        [InlineKeyboardButton(f"{'🟩' if price=='30' else '🟥'} Under 30", callback_data="set:price:30"),
-         InlineKeyboardButton(f"{'🟩' if price=='20' else '🟥'} Under 20", callback_data="set:price:20")],
-        [InlineKeyboardButton("❓ Help", callback_data="menu:help")],
-    ])
+        snooze = f"🟦 Snoozed, {math.ceil(left.total_seconds() / 3600)}h left"
+    rows = [[InlineKeyboardButton(f"{'🟢' if busy else '⚪'} Busy", callback_data="set:mode:busy"),
+             InlineKeyboardButton(f"{'⚪' if busy else '🟢'} Calm", callback_data="set:mode:calm")]]
+    for current, kind, options in (
+        (mode, "alerts", [("all", "All alerts"), ("watchlist", "Watchlist only")]),
+        (holds, "holds", [("long_only", "Long holds"), ("all", "All holds"), ("none", "No holds")]),
+        (scalps, "scalps", [("big_only", "Big scalps"), ("small_only", "Small scalps"), ("all", "All scalps"), ("none", "No scalps")]),
+        (cat, "cat", [("everything", "All categories"), ("actors", "Actors only"), ("awards", "Awards only"), ("movies", "Movies only")]),
+        (price, "price", [("any", "Any price"), ("under40", "Under 40%"), ("30", "Under 30%"), ("20", "Under 20%")]),
+    ):
+        rows += [row(current, value, label, f"set:{kind}:{value}") for value, label in options]
+    rows += [[InlineKeyboardButton(snooze, callback_data="set:snooze")]]
+    if udata is users.get(OWNER_CHAT_ID):
+        rows += [[InlineKeyboardButton("⏭️ Skip next digest", callback_data="set:skipdigest")]]
+    rows += [
+             [InlineKeyboardButton("❓ Help", callback_data="menu:help")]]
+    return InlineKeyboardMarkup(rows)
 
 
 def build_alert_text(pick: dict, close_label: Optional[str], days_left: Optional[int]) -> str:
@@ -869,187 +844,100 @@ def build_alert_text(pick: dict, close_label: Optional[str], days_left: Optional
 
 
 def build_alert_keyboard(ticker: str, market: dict) -> InlineKeyboardMarkup:
+    t = cb(ticker)
     return InlineKeyboardMarkup([[
-        InlineKeyboardButton("📌", callback_data=f"pin:{ticker}"),
-        InlineKeyboardButton("🧮", callback_data=f"calc:{ticker}"),
-        InlineKeyboardButton("🔁", callback_data=f"refresh:alert:{ticker}"),
-        InlineKeyboardButton("🔗", url=build_kalshi_url(market)),
-    ]])
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("📌", callback_data=f"pin:{ticker}"),
-        InlineKeyboardButton("🧮", callback_data=f"calc:{ticker}"),
-        InlineKeyboardButton("📅", callback_data=f"life:{ticker}"),
-        InlineKeyboardButton("🔁", callback_data=f"refresh:alert:{ticker}"),
+        InlineKeyboardButton("📌", callback_data=f"pin:{t}"),
+        InlineKeyboardButton("🧮", callback_data=f"calc:{t}"),
+        InlineKeyboardButton("📋", callback_data=f"proof:{t}"),
+        InlineKeyboardButton("🔁", callback_data=f"refresh:alert:{t}"),
         InlineKeyboardButton("🔗", url=build_kalshi_url(market)),
     ]])
 
 
 # --- Alert loop: score, filter, send with caps and status checks ---
 async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
-    global alerts_today, last_alert_day
-    logger.info(f"=== Check | pool {len(market_pool)} ===")
+    global alerts_today, last_alert_day, outage_notified
+    job_runs["alerts"] = f"{eastern_now():%m-%d %I:%M %p}"
     try:
-        now = datetime.now(timezone.utc)
-        hour = (now.hour - 5) % 24
-        if hour >= 23 or hour < 7:
-            return
-        for cid, udata in users.items():
-            until = udata.get("snooze_until")
-            if until and datetime.fromisoformat(until) > now:
-                continue
-        if last_alert_day != now.date():
-            alerts_today = 0
-            last_alert_day = now.date()
-
-        if len(market_pool) < 5:
-            status = check_kalshi_status()
-            if status == "down":
-                for cid in users:
-                    try:
-                        await context.bot.send_message(cid, "⚠️ Kalshi appears down. Picks may be delayed. Checking again in 15 min.")
-                    except Exception:
-                        pass
-                await asyncio.sleep(900)
-                status = check_kalshi_status()
-                if status == "down":
-                    return
-            new_markets = get_entertainment_markets(20)
-            logger.info(f"Discovery returned {len(new_markets)} markets")
-            update_pool(new_markets)
-            logger.info(f"Pool after discovery: {len(market_pool)}")
-
-        candidates = []
-        for m in list(market_pool.values())[:25]:
-            ticker = m.get("ticker")
-            title = get_display_title(m)
+        await refresh_pool(force=True)
+        if time.time() - last_discovery_at > 600 and await asyncio.to_thread(check_kalshi_status) == "down":
+            if not outage_notified and not in_quiet_hours() and context and context.bot:
+                for cid, udata in list(users.items()):
+                    if not is_snoozed(udata):
+                        try:
+                            await context.bot.send_message(cid, "⚠️ Kalshi appears down. Picks may be delayed. Checking again soon.")
+                            outage_notified = True
+                        except Exception as e:
+                            logger.warning(f"Outage notice failed: {e}")
+            return  # never alert on stale prices
+        outage_notified = False
+        # keep price history during quiet hours so morning moves are real
+        for ticker, m in list(market_pool.items()):
             price = get_market_price(m)
-            if not ticker or price is None or price < 0.05:
+            if price is not None:
+                record_price(ticker, price)
+        await asyncio.to_thread(update_scored)
+        ranked, _ = await asyncio.to_thread(ranked_picks)
+        ranked = [p for p in ranked if p["strength"] != "Weak" and p["score"] >= 30]
+        for p in ranked[:10]:
+            record_pick(p)
+        if in_quiet_hours() or not (context and context.bot):
+            save_state()
+            return
+        today = eastern_now().date()
+        if last_alert_day != today:
+            alerts_today, last_alert_day = 0, today
+        now = datetime.now(timezone.utc)
+        for cid, udata in list(users.items()):
+            if is_snoozed(udata):
                 continue
-            volume = float(m.get("volume_fp") or m.get("volume") or 0)
-            bid = float(m.get("yes_bid_dollars") or m.get("yes_bid") or 0)
-            ask = float(m.get("yes_ask_dollars") or m.get("yes_ask") or 0)
-            spread = abs(ask - bid) if bid and ask else 0.05
-            is_new = ticker not in seen_tickers
-            seen_tickers.add(ticker)
-
-            if ticker in last_alert_time:
-                last_time = last_alert_time[ticker]
-                last_price = price_history.get(ticker, [(None, price)])[-1][1] if price_history.get(ticker) else price
-                price_move = abs(price - last_price) / last_price if last_price else 0
-                threshold = 0.03 if price <= 0.25 else 0.05
-                if now - last_time < timedelta(minutes=40) and price_move < threshold:
+            recent = [t for t in user_alert_counts.get(cid, []) if now - t < timedelta(hours=1)]
+            if len(recent) >= 6:
+                continue
+            sent = udata.setdefault("alerted", {})
+            fresh = []
+            for p in ranked:
+                if not alert_eligible(p, udata):
                     continue
-                if price_move >= threshold:
-                    pick["note"] = "better move"
-
-            moves = {"1h": None}
-            hist = price_history.get(ticker, [])
-            if hist:
-                old = hist[0][1]
-                if old > 0:
-                    moves["1h"] = ((price - old) / old) * 100
-            price_history.setdefault(ticker, []).append((now, price))
-            price_history[ticker] = [(t, p) for t, p in price_history[ticker] if now - t < timedelta(hours=12)]
-
-            vol_ratio = 1.0
-            if len(hist) >= 3:
-                recent_vols = [1 for _ in hist[-3:]]
-                vol_ratio = max(1.0, volume / 50) if volume else 1.0
-
-            pick = make_pick(ticker, title, price, moves, volume, is_new, spread, vol_ratio)
-            pick["market"] = m
-            candidates.append(pick)
-
-        candidates.sort(key=lambda x: -x["score"])
-        # Fetch extra signals only for top candidates to limit API calls
-        for c in candidates[:6]:
-            extra = get_extra_signals(c["ticker"])
-            if extra:
-                c2 = make_pick(c["ticker"], c["title"], c["price"], {"1h": None}, 0, False, extra=extra)
-                c["score"] = max(c["score"], c2["score"])
-                c["reasons"] = list(dict.fromkeys(c["reasons"] + c2["reasons"]))[:4]
-        to_send = [c for c in candidates if c["strength"] in ("Strong", "Standard") and c.get("score", 0) >= 30 and (
-            c.get("pick_type") == "long_hold" or (c.get("pick_type") == "scalp" and c.get("emoji") == "🔪")
-        )]
-        if len(to_send) < 2:
-            weaks = [c for c in candidates if c.get("score", 0) >= 25 and (
-                c.get("pick_type") == "long_hold" or (c.get("pick_type") == "scalp" and c.get("emoji") == "🔪")
-            ) and c["price"] <= 0.35]
-            for w in weaks:
-                if w not in to_send:
-                    to_send.append(w)
-                if len(to_send) >= 3:
+                prev = sent.get(p["ticker"])
+                if prev:
+                    age = now - datetime.fromisoformat(prev[0])
+                    moved = abs(p["price"] - prev[1]) >= 0.03 - 1e-9
+                    if age < timedelta(minutes=40) or (age < timedelta(hours=24) and not moved):
+                        continue
+                fresh.append(p)
+                if len(fresh) == 3:
                     break
-        to_send = to_send[:4]
-
-        if to_send and context and context.bot:
-            lines = []
-            buttons = []
-            for pick in to_send:
-                if pick["pick_type"] == "scalp" and pick.get("emoji") == "🔪":
-                    label = "🔪 SCALP ALERT 🔪"
-                elif pick["pick_type"] == "scalp":
-                    label = "🥄 SCALP ALERT 🥄"
+            if not fresh:
+                continue
+            blocks = [await asyncio.to_thread(pick_block, p, i) for i, p in enumerate(fresh, 1)]
+            if fresh[0]["pick_type"] == "scalp":
+                header = f"{fresh[0]['emoji']} SCALP ALERT {fresh[0]['emoji']}"
+            else:
+                icon = get_header_emoji()
+                header = f"{icon} BUY ALERT {icon}"
+            text = header + "\n\n" + "\n".join(blocks)
+            try:
+                await context.bot.send_message(cid, text[:4096], reply_markup=InlineKeyboardMarkup(
+                    [pick_row(p, i) for i, p in enumerate(fresh, 1)]))
+            except Exception as e:
+                if "blocked" in str(e).lower() or "forbidden" in str(e).lower():
+                    users.pop(cid, None)
                 else:
-                    header = get_header_emoji()
-                    label = f"{header} BUY ALERT {header}"
-                lines.append(
-                    f"{label}\n\n"
-                    f"{pick['title']}\n\n"
-                    f"Current: {pick['price']:.0%}\n"
-                    f"→ {pick['action']}\n"
-                    f"Strength: {pick['strength']}\n"
-                    f"Why: {' • '.join(pick['reasons'])}\n"
-                )
-                buttons.append([
-                    InlineKeyboardButton("📌", callback_data=f"pin:{pick['ticker']}"),
-                    InlineKeyboardButton("🧮", callback_data=f"calc:{pick['ticker']}"),
-                    InlineKeyboardButton("📅", callback_data=f"life:{pick['ticker']}"),
-                    InlineKeyboardButton("🔁", callback_data=f"refresh:alert:{pick['ticker']}"),
-                    InlineKeyboardButton("🔗", url=build_kalshi_url(pick.get("market", {}))),
-                ])
-            text = "\n".join(lines)
-            kb = InlineKeyboardMarkup(buttons)
-            for cid in list(users.keys()):
-                try:
-                    udata = users[cid]
-                    now_ts = datetime.now(timezone.utc)
-                    recent = [t for t in user_alert_counts.get(cid, []) if now_ts - t < timedelta(hours=1)]
-                    if len(recent) >= 6:
-                        continue
-                    eligible = [p for p in to_send if alert_eligible(p, udata)]
-                    if not eligible:
-                        continue
-                    still_open = []
-                    for p in eligible:
-                        m = refresh_market(p["ticker"])
-                        if m and m.get("status") == "open":
-                            still_open.append(p)
-                    if not still_open:
-                        continue
-                    await context.bot.send_message(cid, text, reply_markup=kb)
-                    user_alert_counts.setdefault(cid, []).append(now_ts)
-                    await asyncio.sleep(0.3)
-                except Exception as e:
-                    if "blocked" in str(e).lower() or "forbidden" in str(e).lower():
-                        users.pop(cid, None)
-                        logger.info(f"Removed blocked user {cid}")
-                    pass
-            for pick in to_send:
-                last_alert_time[pick["ticker"]] = now
-                alerts_today += 1
-            logger.info(f"Sent {len(to_send)} alerts in one block")
+                    logger.error(f"Alert send failed: {e}")
+                continue
+            user_alert_counts[cid] = recent + [now]
+            alerts_today += len(fresh)
+            for p in fresh:
+                sent[p["ticker"]] = [now.isoformat(), p["price"]]
+                record_pick(p)
         save_state()
-
-        if len(scored_alerts) >= UPGRADE_GOAL and not learning_state.get("upgrade_notified") and context and context.bot:
+        if sum(1 for r in scored_alerts if not r.get("shadow")) >= UPGRADE_GOAL and not learning_state.get("upgrade_notified"):
             learning_state["upgrade_notified"] = True
             save_state()
-            try:
-                await context.bot.send_message(OWNER_CHAT_ID, "🎉 READY FOR UPGRADE 🎉\n\nClosed scored: 50/50\nSend /log for review.")
-            except Exception:
-                pass
+            await context.bot.send_message(OWNER_CHAT_ID, "🎉 Goal reached. Send /test to review.")
     except Exception as e:
-        logger.error(f"Check failed: {e}")
+        logger.error(f"Check failed: {e}", exc_info=True)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1058,26 +946,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("No access yet.")
         return
     ensure_user(cid)
-    text = (
-        "🎬 Welcome to Culture Bot\n\n"
-        "Tracks Kalshi entertainment markets.\n"
-        "Sends clear picks with targets.\n\n"
-        "Pin what you want.\n"
-        "Search any market.\n"
-        "Tap 🧮 on a pick to see profit or loss.\n\n"
-        "Not financial advice."
-    )
-    await update.message.reply_text(text, reply_markup=menu_keyboard())
+    await panel(context, cid, "start", welcome_text(), menu_keyboard())
 
 
 async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
-    ensure_user(cid)
-    try:
-        await update.message.reply_text("Menu", reply_markup=menu_keyboard())
-    except Exception as e:
-        logger.error(f"menu error: {e}")
-        await update.message.reply_text("Menu unavailable. Try /picks or /help.")
+    if is_allowed(cid):
+        await panel(context, cid, "menu", "Menu", menu_keyboard())
 
 
 async def picks_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1088,66 +963,23 @@ async def picks_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def send_picks(chat_id, context, edit_message=None):
-    ensure_user(str(chat_id))
-    udata = users[str(chat_id)]
-    markets = list(market_pool.values())[:12]
-    if not markets:
-        new_markets = get_entertainment_markets()
-        update_pool(new_markets)
-        markets = list(market_pool.values())[:12]
-        if not markets:
-            err = last_discovery_error or "No open markets found"
-            text = f"🍃 Fresh Picks\n\nStill loading.\n{err}\nTap Refresh in a minute."
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔁 Refresh", callback_data="refresh:picks")]])
-            if edit_message:
-                try:
-                    await edit_message.edit_text(text, reply_markup=kb)
-                    return
-                except Exception:
-                    pass
-            await context.bot.send_message(chat_id, text, reply_markup=kb)
-            return
-
-    lines = ["🍃 Fresh Picks\n"]
-    buttons = []
-    count = 0
-    for m in markets:
-        if count >= 4:
-            break
-        ticker = m.get("ticker")
-        if not ticker:
-            continue
-        refreshed = refresh_market(ticker) or m
-        title = get_display_title(refreshed)
-        price = get_market_price(refreshed)
-        if price is None:
-            continue
-        close_label, days_left = get_close_info(refreshed)
-        pick = make_pick(ticker, title, price, {"1h": None}, 0, False, days_left=days_left)
-        if not passes_filters(pick, udata):
-            continue
-        count += 1
-        close_line = f"Closes: {close_label} ({days_left}d)" if close_label and days_left is not None else ""
-        lines.append(f"{count}. {title}\nCurrent: {price:.0%}\n{close_line}\n→ {pick['action']}\nStrength: {pick['strength']}\n")
-        buttons.append([
-            InlineKeyboardButton("📌", callback_data=f"pin:{ticker}"),
-            InlineKeyboardButton("🧮", callback_data=f"calc:{ticker}"),
-            InlineKeyboardButton("📅", callback_data=f"life:{ticker}"),
-            InlineKeyboardButton("🔗", url=build_kalshi_url(refreshed)),
-        ])
-    if count == 0:
-        lines.append("No picks match your filters.\nWiden them in Settings.")
+    cid = str(chat_id)
+    ensure_user(cid)
+    await refresh_pool(force=edit_message is not None)
+    ranked, rejected = await asyncio.to_thread(ranked_picks)
+    chosen = [p for p in ranked if passes_filters(p, users[cid])][:3]
+    blocks = [await asyncio.to_thread(pick_block, p, i) for i, p in enumerate(chosen, 1)]
+    lines = ["🍃 Fresh Picks\n"] + blocks
+    if not market_pool:
+        lines.append(f"Can’t load Kalshi right now.\n{last_discovery_error}")
+    elif not chosen:
+        why = ", ".join(f"{n} {r}" for r, n in sorted(rejected.items(), key=lambda x: -x[1])[:4])
+        lines.append("Nothing passes the quality bar and your filters right now."
+                     + (f"\nSkipped: {why}" if why else ""))
+    lines.append(f"Updated {eastern_now():%I:%M %p} ET · Rule-based, not financial advice")
+    buttons = [pick_row(p, i) for i, p in enumerate(chosen, 1)]
     buttons.append([InlineKeyboardButton("🔁 Refresh", callback_data="refresh:picks")])
-    text = "\n".join(lines)
-    kb = InlineKeyboardMarkup(buttons)
-
-    if edit_message:
-        try:
-            await edit_message.edit_text(text, reply_markup=kb)
-            return
-        except Exception as e:
-            logger.warning(f"Edit failed, sending new: {e}")
-    await context.bot.send_message(chat_id, text, reply_markup=kb)
+    await panel(context, cid, "picks", "\n".join(lines)[:4096], InlineKeyboardMarkup(buttons), edit_message)
 
 
 async def watchlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1157,297 +989,53 @@ async def watchlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_watchlist(cid, context)
 
 
-async def send_watchlist(chat_id: str, context):
+async def send_watchlist(chat_id: str, context, message=None):
     ensure_user(chat_id)
-    udata = users[chat_id]
-    wl = udata.get("watchlist", set())
-    if not wl:
-        await context.bot.send_message(chat_id, "🍿 WATCHLIST\n\nNo pins yet.\nTap 📌 on a pick to start.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🍃 Fresh Picks", callback_data="menu:picks")]]))
-        return
-    await context.bot.send_message(chat_id, "🍿 WATCHLIST\n")
-    for ticker in list(wl)[:6]:
-        refreshed = refresh_market(ticker)
-        market = refreshed or market_pool.get(ticker, {})
-        title = ticker_titles.get(ticker) or get_display_title(market) or ticker
-        price = get_market_price(market) if market else None
-        entry = udata.get("pin_entries", {}).get(ticker, price)
-        custom = udata.get("custom_targets", {}).get(ticker)
-        has_custom = bool(custom)
-        close_label, days_left = get_close_info(market) if market else (None, None)
-        direction = ""
-        if price and entry:
-            direction = " 🔺" if price > entry else " 🔻" if price < entry else ""
-        current_str = f"{price:.0%}{direction}" if price else "—"
-        ent_str = f"{entry:.0%}" if entry else "—"
-        close_line = f"\nCloses: {close_label} ({days_left}d)" if close_label and days_left is not None else ""
-        if custom:
-            action = f"target {custom.get('profit','?')}% · stop {custom.get('stop','?')}%"
-        else:
-            action = "bot target"
-        text = (
-            f"{clean_title(title, 90)}\n\n"
-            f"Current: {current_str}\n"
-            f"Ent: {ent_str}{close_line}\n"
-            f"→ {action}"
-        )
-        kb = watchlist_keyboard(ticker, market, has_custom)
-        await context.bot.send_message(chat_id, text, reply_markup=kb)
-    await context.bot.send_message(
-        chat_id,
-        "—",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔁 Refresh", callback_data="refresh:watch")],
-            [InlineKeyboardButton("CLEAR", callback_data="clear:ask")],
-        ]),
-    )
+    for ticker in list(users[chat_id].get("watchlist", set())):
+        await asyncio.to_thread(refresh_market, ticker)
+    text, kb = watch_view(chat_id)
+    await panel(context, chat_id, "watch", text, kb, message)
 
 
 async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
-    if not is_allowed(cid):
-        return
-    ensure_user(cid)
-    await update.message.reply_text("🔔 Alert settings", reply_markup=settings_keyboard(users[cid]))
+    if is_allowed(cid):
+        ensure_user(cid)
+        await panel(context, cid, "settings", "🔔 Alert settings", settings_keyboard(users[cid]))
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
-    if not is_allowed(cid):
-        return
-    admin = is_admin(cid)
-    text = (
-        "❓ Help\n\n"
-        "What the bot does\n"
-        "Scans Kalshi entertainment markets and sends picks with a price, a target, and a reason.\n\n"
-        "Labels\n"
-        "• 🔐 Short hold — target in a range, not to resolution\n"
-        "• 🔐 Long hold — higher target, meant to ride longer\n"
-        "• 🔪 Big scalp — quick exit, tight stop\n"
-        "• 🥄 Small scalp — smaller move, tighter stop\n\n"
-        "Strength\n"
-        "• Strong — high score and multiple signals\n"
-        "• Standard — decent score or one signal\n"
-        "• Weak — low score\n\n"
-        "Why it picks\n"
-        "• Low / good price\n"
-        "• Price move (1h)\n"
-        "• Tight spread\n"
-        "• Vol 2.0x+ = volume spike (higher score)\n"
-        "• Vol 1.5x+ = elevated volume\n"
-        "• Closes in Xd = time left affects score\n\n"
-        "Buttons\n"
-        "• 📌 pin to watchlist\n"
-        "• 🧮 calculator (send a dollar amount)\n"
-        "• 📅 close date and days left\n"
-        "• 🔗 open on Kalshi\n\n"
-        "Settings\n"
-        "• Busy = all picks that pass filters\n"
-        "• Calm = strong picks only\n"
-        "• Holds / Scalps / Volume / Category / Price filters\n"
-        "• 🟥/🟦 Snooze — pause alerts for 2h, 6h, 12h, or 24h\n"
-        "• ⏭️ Skip next digest — skip the next picks-of-day or weekly best\n\n"
-        "Digests\n"
-        "• 📊 Picks of the day — every 6 hours, biggest movers\n"
-        "• 🏆 Weekly best — 9 AM and 6 PM, top pick of the week\n"
-        "• Tap 📊 Today or 🏆 Weekly on /top to pull the latest\n\n"
-        "Quick fixes\n"
-        "• No picks? Tap Fresh Picks\n"
-        "• Search empty? Try a shorter word\n"
-        "• Pins old? Open Watchlist and tap Refresh\n"
-        "• Stuck? Message the admin\n\n"
-    )
-    if admin:
-        text += (
-            "Admin\n"
-            "• /test — full status and debugger\n"
-            "• /log — performance log\n"
-            "• /stats — user and alert counts\n"
-            "• Add subscribers by having them message the bot\n\n"
-        )
-    text += "Not financial advice."
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🍃 Fresh Picks", callback_data="menu:picks")],
-        [InlineKeyboardButton("🔍 Search", callback_data="menu:search")],
-    ])
-    await update.message.reply_text(text, reply_markup=kb)
-    if not is_allowed(cid):
-        await update.message.reply_text("No access.")
-        return
-    text = (
-        "❓ Help\n\n"
-        "What the bot does\n"
-        "Scans Kalshi entertainment markets and sends picks with a price, a target, and a reason.\n\n"
-        "Labels\n"
-        "• 🔐 Short hold — target in a range, not to resolution\n"
-        "• 🔐 Long hold — higher target, meant to ride longer\n"
-        "• 🔪 Big scalp — quick exit, tight stop\n"
-        "• 🥄 Small scalp — smaller move, tighter stop\n\n"
-        "Strength\n"
-        "• Strong — high score and multiple signals\n"
-        "• Standard — decent score or one signal\n"
-        "• Weak — low score\n\n"
-        "Why it picks\n"
-        "• Low / good price\n"
-        "• Price move (1h)\n"
-        "• Tight spread\n"
-        "• Vol 2.0x+ = volume spike (higher score)\n"
-        "• Vol 1.5x+ = elevated volume\n"
-        "• Closes in Xd = time left affects score\n\n"
-        "Buttons\n"
-        "• 📌 pin to watchlist\n"
-        "• 🧮 calculator (send a dollar amount)\n"
-        "• 📅 close date and days left\n"
-        "• 🔗 open on Kalshi\n\n"
-        "Settings\n"
-        "• Busy = all picks that pass filters\n"
-        "• Calm = strong picks only\n"
-        "• Holds / Scalps / Volume / Category / Price filters\n"
-        "• 🟥/🟦 Snooze — pause alerts for 2h, 6h, 12h, or 24h\n"
-        "• ⏭️ Skip next digest — skip the next picks-of-day or weekly best\n\n"
-        "Digests\n"
-        "• 📊 Picks of the day — every 6 hours, biggest movers\n"
-        "• 🏆 Weekly best — 9 AM and 6 PM, top pick of the week\n"
-        "• Tap 📊 Today or 🏆 Weekly on /top to pull the latest\n\n"
-        "Quick fixes\n"
-        "• No picks? Tap Fresh Picks\n"
-        "• Search empty? Try a shorter word\n"
-        "• Pins old? Open Watchlist and tap Refresh\n"
-        "• Stuck? Message the admin\n\n"
-        "Not financial advice."
-    )
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📖 How it works", callback_data="help:about")],
-        [InlineKeyboardButton("Start", callback_data="menu:start")],
-    ])
-    await update.message.reply_text(text, reply_markup=kb)
+    if is_allowed(cid):
+        await show_help(cid, context)
 
 
 async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
-    if not is_allowed(cid):
-        return
-    await update.message.reply_text("/start /menu /picks /top /settings /help /list /test")
-
-
-async def log_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    cid = str(update.effective_chat.id)
-    if not is_admin(cid):
-        return
-    n = len(scored_alerts)
-    wins = sum(1 for s in scored_alerts if s.get("result") == "WON")
-    rate = int((wins / n) * 100) if n else 0
-    status = "READY FOR UPGRADE" if n >= UPGRADE_GOAL else "Collecting"
-    text = (
-        f"PERFORMANCE LOG\n"
-        f"Version: 5.0\n\n"
-        f"Closed: {n}/{UPGRADE_GOAL}\n"
-        f"Status: {status}\n"
-        f"Win rate: {rate}%\n"
-        f"Alerts today: {alerts_today}\n"
-        f"Pool: {len(market_pool)}\n"
-        f"Last error: {last_discovery_error or 'none'}"
-    )
-    await update.message.reply_text(text)
-
-
-async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    cid = str(update.effective_chat.id)
-    if not is_admin(cid):
-        return
-    n = len(scored_alerts)
-    extra = "\n🎉 Ready — send /log" if n >= UPGRADE_GOAL else ""
-    text = f"Stats\n\nClosed: {n}/{UPGRADE_GOAL}{extra}\nPool: {len(market_pool)}\nToday: {alerts_today}"
-    await update.message.reply_text(text)
+    if is_allowed(cid):
+        await panel(context, cid, "list", "/start /menu /picks /watchlist /top /settings /help /list"
+                    + (" /test" if is_admin(cid) else ""))
 
 
 async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cid = str(update.effective_chat.id)
+    if not is_admin(cid):
+        return
     try:
-        cid = str(update.effective_chat.id)
-        if not is_admin(cid):
-            return
-        n = len(scored_alerts)
-        wins = sum(1 for s in scored_alerts if s.get("result") == "WON")
-        rate = int((wins / n) * 100) if n else 0
-        pool_size = len(market_pool)
-        if pool_size == 0:
-            logger.info("Test: pool empty, forcing discovery")
-            forced = await asyncio.to_thread(get_entertainment_markets, 10)
-            update_pool(forced)
-            pool_size = len(market_pool)
-        media_count = sum(1 for m in market_pool.values() if any(k in (m.get("title") or "").lower() for k in MEDIA_KEYWORDS))
-        media_pct = int((media_count / pool_size) * 100) if pool_size else 0
-        r = kalshi_get("/series", params={"category": "Entertainment", "limit": 1}, timeout=8)
-        api_ok = bool(r)
-        try:
-            from zoneinfo import ZoneInfo
-            now_et = datetime.now(ZoneInfo("America/New_York"))
-            time_str = now_et.strftime("%I:%M %p")
-        except Exception:
-            time_str = "unknown"
-        emoji = get_header_emoji()
-        udata = users.get(cid, {})
-        sample = next(iter(market_pool.values()), None)
-        sample_title = get_display_title(sample) if sample else "none"
-        close_label, days_left = get_close_info(sample) if sample else (None, None)
-        close_ok = close_label is not None and days_left is not None
-        search_count = 0
-        try:
-            search_count = len(search_markets("vogue", limit=3))
-        except Exception:
-            pass
-        search_pct = min(100, search_count * 33)
-        pick_ok = False
-        try:
-            if sample:
-                price = get_market_price(sample)
-                if price:
-                    p = make_pick(sample.get("ticker", ""), sample_title, price, {"1h": None}, 0, False)
-                    pick_ok = bool(p.get("action"))
-        except Exception:
-            pass
-        goal_pct = int((n / UPGRADE_GOAL) * 100) if UPGRADE_GOAL else 0
-        text = (
-            f"🧪 TEST\n\n"
-            f"Time: {time_str} ET\n"
-            f"Header emoji: {emoji}\n"
-            f"\n🟢/🔴 Status\n"
-            f"{'🟢' if api_ok else '🔴'} API connection: {'yes' if api_ok else 'no'}\n"
-            f"{'🟢' if media_pct >= 80 else '🔴'} Entertainment pool: {media_pct}% ({media_count}/{pool_size})\n"
-            f"{'🟢' if close_ok else '🔴'} Close date readable: {'yes' if close_ok else 'no'}\n"
-            f"{'🟢' if search_pct > 0 else '🔴'} Search works: {search_pct}%\n"
-            f"{'🟢' if pick_ok else '🔴'} Pick builds: {'yes' if pick_ok else 'no'}\n"
-            f"{'🟢' if not last_discovery_error else '🔴'} Discovery: {last_discovery_error or 'clean'}\n"
-            f"🟢 Markets found: {pool_size}\n"
-            f"🟢 Help: registered\n"
-            f"🟢 Digests: registered\n"
-            f"🟢 Snooze: available\n"
-            f"🟢 Load times: ~5-10 sec search, ~5 sec picks\n"
-            f"🟢 Commands: menu, help, picks registered\n"
-            f"\nSettings\n"
-            f"Alerts: {udata.get('alert_mode', 'all')}\n"
-            f"Holds: {udata.get('show_holds', 'long_only')}\n"
-            f"Scalps: {udata.get('show_scalps', 'big_only')}\n"
-            f"Category: {udata.get('category_filter', 'everything')}\n"
-            f"\nProgress\n"
-            f"Scored closed: {n}/{UPGRADE_GOAL} ({goal_pct}%)\n"
-            f"Win rate: {rate}%\n"
-            f"Alerts today: {alerts_today}\n"
-            f"Empty scans: {empty_scan_count}\n"
-            f"\nSample\n"
-            f"{sample_title}\n"
-            f"Closes: {close_label or 'unknown'} ({days_left}d)\n"
-            f"\n─────────────\n"
-            f"🔑 Key\n"
-            f"Tap the button below for definitions."
-        )
+        await panel(context, cid, "test", "🧪 Running checks…")
+        await refresh_pool(force=True)
+        names = [j.name for j in context.job_queue.jobs()]
+        checks = await asyncio.to_thread(run_self_check, names)
+        failed = sum(1 for ok, _ in checks if not ok)
+        text = (f"🧪 TEST · {eastern_now():%I:%M %p} ET\n{failed} issue(s)\n\n" + "\n".join(goal_stats()) + "\n\n"
+                + "\n".join(f"{'🟢' if ok else '🔴'} {label}" for ok, label in checks))
+        if recent_errors:
+            text += "\n\nLatest errors:\n" + "\n".join(list(recent_errors)[-3:])
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔑 Show key", callback_data="test:key")]])
-        await update.message.reply_text(text, reply_markup=kb)
+        await panel(context, cid, "here", text[:4096], kb, SimpleRef(context, cid, users[cid]["panels"]["test"]))
     except Exception as e:
-        logger.error(f"test_cmd failed: {e}")
-        try:
-            await update.message.reply_text("Test failed. Try again in a minute.")
-        except Exception:
-            pass
+        logger.error(f"test_cmd failed: {e}", exc_info=True)
+        await update.message.reply_text(f"Test failed: {str(e)[:200]}")
 
 
 async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1455,310 +1043,204 @@ async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(cid):
         return
     ensure_user(cid)
-    loading = await update.message.reply_text("⭐ TOP PICK ⭐\n\nLoading…")
-    if not market_pool:
-        new_markets = get_entertainment_markets()
-        update_pool(new_markets)
-    if not market_pool:
-        await update.message.reply_text("No markets in pool yet. Scanner may still be loading. Try /picks first.")
-        return
-    best = None
-    best_score = -1
-    for ticker, m in list(market_pool.items()):
-        price = get_market_price(m)
-        if price is None:
-            continue
-        title = get_display_title(m)
-        close_label, days_left = get_close_info(m)
-        pick = make_pick(ticker, title, price, {"1h": None}, float(m.get("volume", 0) or 0), False, days_left=days_left)
-        if pick["score"] > best_score:
-            best_score = pick["score"]
-            best = pick
-            best["market"] = m
-            best["close_label"] = close_label
-            best["days_left"] = days_left
-    if not best:
-        await update.message.reply_text("No scored pick right now.")
-        return
-    close_line = ""
-    if best.get("close_label") and best.get("days_left") is not None:
-        close_line = f"Closes: {best['close_label']} ({best['days_left']}d)\n"
-    text = (
-        f"⭐ TOP PICK ⭐\n\n"
-        f"{best['title']}\n\n"
-        f"Current: {best['price']:.0%}\n"
-        f"{close_line}"
-        f"→ {best['action']}\n"
-        f"Strength: {best['strength']}\n"
-        f"Why: {' • '.join(best['reasons'])}"
-    )
-    kb = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("📍", callback_data=f"pin:{best['ticker']}"),
-            InlineKeyboardButton("🧮", callback_data=f"calc:{best['ticker']}"),
-            InlineKeyboardButton("⌚", callback_data=f"life:{best['ticker']}"),
-            InlineKeyboardButton("🔗", url=build_kalshi_url(best.get("market", {}))),
-        ],
-        [InlineKeyboardButton("📊 Today", callback_data="digest:day"),
-         InlineKeyboardButton("🏆 Weekly", callback_data="digest:week")],
-    ])
-    last_id = users[cid].get("last_top_msg_id")
-    if last_id:
-        try:
-            await context.bot.edit_message_text(
-                chat_id=cid,
-                message_id=last_id,
-                text=text,
-                reply_markup=kb,
-            )
-            return
-        except Exception:
-            pass
-    try:
-        await loading.edit_text(text, reply_markup=kb)
-        users[cid]["last_top_msg_id"] = loading.message_id
-    except Exception:
-        msg = await update.message.reply_text(text, reply_markup=kb)
-        users[cid]["last_top_msg_id"] = msg.message_id
-    save_state()
+    await refresh_pool()
+    ranked, _ = await asyncio.to_thread(ranked_picks)
+    ranked = [p for p in ranked if passes_filters(p, users[cid])]
+    digest = [InlineKeyboardButton("📊 Today", callback_data="digest:day"),
+              InlineKeyboardButton("🏆 Weekly", callback_data="digest:week")]
+    if ranked:
+        text = "⭐ TOP PICK ⭐\n\n" + await asyncio.to_thread(pick_block, ranked[0], 1)
+        kb = InlineKeyboardMarkup([pick_row(ranked[0], 1), digest])
+    else:
+        text, kb = "⭐ TOP PICK ⭐\n\nNothing passes the quality bar right now.", InlineKeyboardMarkup([digest])
+    await panel(context, cid, "top", text, kb)
 
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
-    data = query.data
+    data = query.data or ""
     cid = str(query.message.chat_id)
+    answered = False
+
+    async def toast(text=None, alert=False):
+        nonlocal answered
+        if not answered:  # Telegram allows ONE answer per tap
+            answered = True
+            await query.answer(text, show_alert=alert)
+
+    if not is_allowed(cid):
+        await toast("No access yet.", True)
+        return
     ensure_user(cid)
-
-    if data.startswith("pin:"):
-        ticker = data.split(":", 1)[1]
-        users[cid]["watchlist"].add(ticker)
-        market = market_pool.get(ticker, {})
-        price = get_market_price(market)
-        if price:
-            users[cid]["pin_entries"][ticker] = price
+    u = users[cid]
+    msg = query.message
+    try:
+        action, _, arg = data.partition(":")
+        if action == "pin":
+            ticker = uncb(arg)
+            if ticker in u["watchlist"]:
+                await toast("Already pinned")
+            else:
+                m = await asyncio.to_thread(refresh_market, ticker) or market_pool.get(ticker, {})
+                price = get_market_price(m)
+                u["watchlist"].add(ticker)
+                if price is not None:
+                    u["pin_entries"][ticker] = price
+                    u.setdefault("watch_last", {})[ticker] = price
+                    thesis = recommended.get(ticker)
+                    fresh = thesis and datetime.now(timezone.utc) - datetime.fromisoformat(thesis["at"]) < timedelta(hours=24)
+                    if not fresh:
+                        pick = score_market(m)
+                        thesis = thesis_of(pick) if pick else {}
+                    u.setdefault("theses", {})[ticker] = {**thesis, "at": datetime.now(timezone.utc).isoformat()}
+                    u.setdefault("pin_targets", {})[ticker] = list(get_target_and_stop(
+                        {"price": price, "pick_type": thesis.get("type", "short_hold")}))
+                    u.setdefault("sell_state", {}).pop(ticker, None)
+                await toast("📌 Pinned. I’ll alert you on price moves.")
+        elif action in ("unpin", "bot"):
+            ticker = uncb(arg)
+            u["custom_targets"].pop(ticker, None)
+            if action == "unpin":
+                u["watchlist"].discard(ticker)
+                for key in ("pin_entries", "watch_last", "pin_targets", "theses", "sell_state"):
+                    u.get(key, {}).pop(ticker, None)
+                if ticker in u.get("watch_done", []):
+                    u["watch_done"].remove(ticker)
+            await toast("Removed" if action == "unpin" else "Back to bot targets")
+            text, kb = watch_view(cid)
+            await panel(context, cid, "watch", text, kb, msg)
+        elif action == "custom":
+            rows = [[InlineKeyboardButton(f"+{n} / -{n}", callback_data=f"preset:{arg}:{n}")] for n in (10, 15, 20)]
+            rows += [[InlineKeyboardButton("Manual", callback_data=f"manual:{arg}")],
+                     [InlineKeyboardButton("⬅️ Back", callback_data="refresh:watch")]]
+            await toast("Choose targets")
+            await msg.edit_reply_markup(reply_markup=InlineKeyboardMarkup(rows))
+        elif action == "preset":
+            key, delta = arg.split(":")[0], int(arg.split(":")[1])
+            ticker = uncb(key)
+            price = get_market_price(market_pool.get(ticker, {}))
+            if price is None:
+                await toast("No price right now", True)
+                return
+            profit = max(1, min(99, round(price * 100) + delta))
+            stop = max(1, min(99, round(price * 100) - delta))
+            u["custom_targets"][ticker] = {"profit": profit, "stop": stop}
+            u["pending_custom"] = None
+            await toast(f"Set: target {profit}% · stop {stop}%")
+            text, kb = watch_view(cid)
+            await panel(context, cid, "watch", text, kb, msg)
+        elif action in ("manual", "calc"):
+            ticker = uncb(arg)
+            u["pending_custom"] = ticker if action == "manual" else None
+            u["pending_calc"] = ticker if action == "calc" else None
+            await toast()
+            prompt = ("Send exact numbers.\nExample: profit 45 stop 20" if action == "manual"
+                      else f"How much for {clean_title(ticker_titles.get(ticker, ticker), 40)}?\nSend a number (example: 100)")
+            await panel(context, cid, "prompt", prompt)
+        elif action == "proof":
+            ticker = uncb(arg)
+            await toast("Checking rules…")
+            m = await asyncio.to_thread(refresh_market, ticker) or market_pool.get(ticker)
+            if not m:
+                await panel(context, cid, "proof", "Couldn’t load that market. Try again.")
+                return
+            series = await asyncio.to_thread(get_series_info, market_series(m))
+            extra = await asyncio.to_thread(get_extra_signals, ticker)
+            await panel(context, cid, "proof", proof_text(m, series, extra))
+        elif action == "life":
+            ticker = uncb(arg)
+            m = market_pool.get(ticker) or await asyncio.to_thread(refresh_market, ticker) or {}
+            label, days = get_close_info(m)
+            info = f"Closes: {label} ({days}d)" if label else "Close time unknown"
+            await toast(f"⌚ {get_display_title(m)[:120]}\n{info}", True)
+        elif data == "clear:ask":
+            await toast()
+            await msg.edit_reply_markup(reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("Yes, clear all pins", callback_data="clear:yes")],
+                [InlineKeyboardButton("No", callback_data="refresh:watch")]]))
+        elif data == "clear:yes":
+            u["watchlist"] = set()
+            for key in ("custom_targets", "pin_entries", "watch_last", "pin_targets", "theses", "sell_state"):
+                u[key] = {}
+            u["watch_done"] = []
+            await toast("Cleared")
+            text, kb = watch_view(cid)
+            await panel(context, cid, "watch", text, kb, msg)
+        elif data == "test:key":
+            await toast()
+            await panel(context, cid, "testkey",
+                        "🔑 Key\n\n🟢 passed\n🔴 needs attention\nSeries count -1 = that request failed\n"
+                        "Quality pass = markets good enough to recommend\nJobs = last time each scheduled task ran")
+        elif action == "digest":
+            key, builder = ("day", day_digest) if arg == "day" else ("week", week_digest)
+            sent = await send_digest(context, key, builder, chat_id=cid)
+            await toast("Updated" if sent else "Nothing to report yet", not sent)
+        elif action == "menu":
+            await toast()
+            if arg == "picks":
+                await send_picks(cid, context)
+            elif arg == "watch":
+                await send_watchlist(cid, context)
+            elif arg == "help":
+                await show_help(cid, context)
+            elif arg == "settings":
+                await panel(context, cid, "settings", "🔔 Alert settings", settings_keyboard(u))
+            elif arg == "search":
+                await panel(context, cid, "prompt", "Send what you’re looking for.\nExample: harry potter")
+        elif data == "refresh:picks":
+            await toast("Refreshing…")
+            await send_picks(cid, context, edit_message=msg)
+        elif data == "refresh:watch":
+            await toast()
+            await send_watchlist(cid, context, message=msg)
+        elif data.startswith("refresh:alert:"):
+            ticker = uncb(data.split(":", 2)[2])
+            m = await asyncio.to_thread(refresh_market, ticker) or market_pool.get(ticker)
+            pick = score_market(m) if m else None
+            if not pick:
+                await toast("No price right now", True)
+                return
+            await toast("Refreshed")
+            text = build_alert_text(pick, pick["close_label"], pick["days_left"])
+            try:
+                await msg.edit_text(text, reply_markup=build_alert_keyboard(ticker, m))
+            except Exception as e:
+                if "not modified" not in str(e).lower():
+                    raise
+        elif data == "set:snooze":
+            await toast()
+            await msg.edit_reply_markup(reply_markup=snooze_keyboard())
+        elif action == "snooze":
+            if arg == "0":
+                u.pop("snooze_until", None)
+                await toast("Snooze cleared")
+            elif arg != "back":
+                u["snooze_until"] = (datetime.now(timezone.utc) + timedelta(hours=int(arg))).isoformat()
+                await toast(f"Snoozed {arg}h")
+            await toast()
+            await msg.edit_reply_markup(reply_markup=settings_keyboard(u))
+        elif data == "set:skipdigest":
+            u["skip_next_digest"] = True
+            await toast("Next digest will be skipped")
+        elif action == "set":
+            kind, _, val = arg.partition(":")
+            field = {"mode": "mode", "alerts": "alert_mode", "cat": "category_filter",
+                     "price": "price_filter", "holds": "show_holds", "scalps": "show_scalps"}.get(kind)
+            if field:
+                changed = u.get(field) != val
+                u[field] = val
+                await toast("Updated" if changed else "Already on")
+                if changed:
+                    await msg.edit_reply_markup(reply_markup=settings_keyboard(u))
+        elif action == "help":
+            await show_help(cid, context)
+        await toast()
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            logger.error(f"Button {data} failed: {e}", exc_info=True)
+            await toast("That didn’t work. Try again.", True)
+    finally:
         save_state()
-        await query.answer("📌 Pinned", show_alert=False)
-
-    elif data.startswith("unpin:"):
-        ticker = data.split(":", 1)[1]
-        users[cid]["watchlist"].discard(ticker)
-        users[cid]["custom_targets"].pop(ticker, None)
-        save_state()
-        await query.message.reply_text("Removed")
-
-    elif data.startswith("bot:"):
-        ticker = data.split(":", 1)[1]
-        users[cid]["custom_targets"].pop(ticker, None)
-        save_state()
-        await query.message.reply_text("Back to bot targets")
-
-    elif data.startswith("custom:"):
-        ticker = data.split(":", 1)[1]
-        users[cid]["pending_custom"] = ticker
-        save_state()
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("+10 / -10", callback_data=f"preset:{ticker}:10:10"),
-             InlineKeyboardButton("+15 / -15", callback_data=f"preset:{ticker}:15:15")],
-            [InlineKeyboardButton("+20 / -20", callback_data=f"preset:{ticker}:20:20"),
-             InlineKeyboardButton("Manual", callback_data=f"manual:{ticker}")],
-        ])
-        await query.message.reply_text("Set targets for this pick:", reply_markup=kb)
-
-    elif data.startswith("preset:"):
-        parts = data.split(":")
-        if len(parts) >= 4:
-            ticker = parts[1]
-            delta_up = int(parts[2])
-            delta_down = int(parts[3])
-            market = market_pool.get(ticker, {})
-            price = get_market_price(market) or 0.3
-            profit = max(1, min(99, int(price * 100) + delta_up))
-            stop = max(1, min(99, int(price * 100) - delta_down))
-            users[cid]["custom_targets"][ticker] = {"profit": profit, "stop": stop}
-            users[cid]["pending_custom"] = None
-            save_state()
-            await query.message.reply_text(f"Set: target {profit}% · stop {stop}%")
-
-    elif data.startswith("manual:"):
-        ticker = data.split(":", 1)[1]
-        users[cid]["pending_custom"] = ticker
-        save_state()
-        await query.message.reply_text("Send exact numbers.\nExample: profit 45 stop 20")
-
-    elif data.startswith("calc:"):
-        ticker = data.split(":", 1)[1]
-        users[cid]["pending_calc"] = ticker
-        save_state()
-        title = ticker_titles.get(ticker, ticker)
-        await query.message.reply_text(f"How much for {clean_title(title, 40)}?\nSend a number (example: 100)")
-
-    elif data == "clear:ask":
-        kb = InlineKeyboardMarkup([[InlineKeyboardButton("Yes", callback_data="clear:yes"), InlineKeyboardButton("No", callback_data="clear:no")]])
-        await query.message.reply_text("Clear all pins?", reply_markup=kb)
-
-    elif data == "clear:yes":
-        users[cid]["watchlist"] = set()
-        users[cid]["custom_targets"] = {}
-        save_state()
-        await query.message.reply_text("Cleared")
-
-    elif data == "clear:no":
-        await query.message.reply_text("Cancelled")
-
-    elif data == "test:key":
-        await query.message.reply_text(
-            "🔑 Key\n\n"
-            "API connection — bot can reach Kalshi\n"
-            "Entertainment pool — % of markets that match actor/movie keywords\n"
-            "Close date readable — bot can parse when the sample market ends\n"
-            "Search works — % of a sample search that returned results\n"
-            "Pick builds — bot can turn a market into a recommendation\n"
-            "Discovery — last scan finished without error\n"
-            "Progress — closed scored alerts toward the 50 goal"
-        )
-
-    elif data == "digest:day":
-        await picks_of_day(context)
-        await query.answer("Sent")
-    elif data == "digest:week":
-        await weekly_best(context)
-        await query.answer("Sent")
-
-    elif data == "menu:picks":
-        await send_picks(cid, context)
-    elif data == "menu:watch":
-        await send_watchlist(cid, context)
-    elif data == "menu:help":
-        await context.bot.send_message(cid, "❓ Help\n\nTap /help for the full guide.")
-    elif data == "menu:settings":
-        await context.bot.send_message(cid, "🔔 Alert settings", reply_markup=settings_keyboard(users[cid]))
-    elif data == "menu:search":
-        await query.message.reply_text("Send what you’re looking for.\nExample: harry potter\n(~5-10 sec)")
-    elif data == "menu:start":
-        text = (
-            "🎬 Welcome to Culture Bot\n\n"
-            "Tracks Kalshi entertainment markets.\n"
-            "Sends clear picks with targets.\n\n"
-            "Pin what you want.\n"
-            "Search any market.\n"
-            "Tap 🧮 on a pick to see profit or loss.\n\n"
-            "Not financial advice."
-        )
-        await query.message.reply_text(text, reply_markup=menu_keyboard())
-
-    elif data == "set:skipdigest":
-        users[cid]["skip_next_digest"] = True
-        save_state()
-        await query.answer("Next digest skipped")
-
-    elif data == "set:snooze":
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("2 hours", callback_data="snooze:2"),
-             InlineKeyboardButton("6 hours", callback_data="snooze:6")],
-            [InlineKeyboardButton("12 hours", callback_data="snooze:12"),
-             InlineKeyboardButton("24 hours", callback_data="snooze:24")],
-            [InlineKeyboardButton("Clear snooze", callback_data="snooze:0")],
-        ])
-        await query.message.reply_text("😴 Snooze alerts", reply_markup=kb)
-
-    elif data.startswith("snooze:"):
-        hours = int(data.split(":")[1])
-        if hours == 0:
-            users[cid].pop("snooze_until", None)
-            await query.answer("Snooze cleared")
-        else:
-            users[cid]["snooze_until"] = (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat()
-            await query.answer(f"Snoozed {hours}h")
-        save_state()
-        await query.message.edit_reply_markup(reply_markup=settings_keyboard(users[cid]))
-
-    elif data.startswith("set:"):
-        if data == "set:all":
-            users[cid]["alert_mode"] = "all"
-            users[cid]["show_holds"] = "all"
-            users[cid]["show_scalps"] = "all"
-            users[cid]["category_filter"] = "everything"
-            users[cid]["price_filter"] = "any"
-            save_state()
-            await query.edit_message_reply_markup(reply_markup=settings_keyboard(users[cid]))
-            await query.message.reply_text("All alerts on.")
-            return
-        parts = data.split(":")
-        if len(parts) < 3:
-            return
-        _, kind, val = parts
-        if kind == "mode":
-            users[cid]["mode"] = val
-        elif kind == "alerts":
-            users[cid]["alert_mode"] = val
-        elif kind == "cat":
-            users[cid]["category_filter"] = val
-        elif kind == "price":
-            users[cid]["price_filter"] = val
-        elif kind == "holds":
-            users[cid]["show_holds"] = val
-        elif kind == "scalps":
-            users[cid]["show_scalps"] = val
-        elif kind == "vol":
-            users[cid]["volume_filter"] = val
-        save_state()
-        await query.edit_message_reply_markup(reply_markup=settings_keyboard(users[cid]))
-        await query.message.reply_text("Updated.")
-
-    elif data == "help:about":
-        await query.message.reply_text("Scans entertainment markets, sends picks with targets, lets you pin and follow. Uses public data. Not financial advice.")
-
-    elif data == "help:settings":
-        await query.message.reply_text(
-            "Settings\n\n"
-            "• All alerts — every matching pick\n"
-            "• Watchlist only — only pins\n"
-            "• Long holds only — default for holds\n"
-            "• Include short holds — short holds also send alerts\n"
-            "• Big scalps only — default. Small scalps stay in Fresh Picks\n"
-            "• Include small scalps — small scalps also send alerts\n"
-            "• Categories — limit to actors, awards, or movies\n"
-            "• Price — cap how high the current % can be\n\n"
-            "Green means on. Tap to switch."
-        )
-
-    elif data.startswith("life:"):
-        ticker = data.split(":", 1)[1]
-        m = market_pool.get(ticker) or refresh_market(ticker) or {}
-        title = get_display_title(m) or ticker
-        close_label, days_left = get_close_info(m)
-        if close_label and days_left is not None:
-            msg = f"⌚ {title}\nCloses: {close_label} ({days_left}d)"
-        else:
-            msg = f"⌚ {title}\nClose time unknown"
-        await query.answer(msg, show_alert=True)
-
-    elif data.startswith("refresh:alert:"):
-        ticker = data.split(":", 2)[2]
-        m = refresh_market(ticker) or market_pool.get(ticker) or {}
-        if not m:
-            await query.answer("Market not found", show_alert=True)
-            return
-        title = get_display_title(m)
-        price = get_market_price(m)
-        if price is None:
-            await query.answer("No price right now", show_alert=True)
-            return
-        close_label, days_left = get_close_info(m)
-        pick = make_pick(ticker, title, price, {"1h": None}, float(m.get("volume", 0) or 0), False, days_left=days_left)
-        text = build_alert_text(pick, close_label, days_left)
-        kb = build_alert_keyboard(ticker, m)
-        try:
-            await query.edit_message_text(text, reply_markup=kb)
-        except Exception:
-            await query.answer("Could not refresh", show_alert=True)
-
-    elif data == "refresh:picks":
-        await send_picks(cid, context, edit_message=query.message)
-
-    elif data == "refresh:watch":
-        await send_watchlist(cid, context)
 
 
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1766,192 +1248,100 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(cid):
         return
     ensure_user(cid)
+    u = users[cid]
     text = update.message.text.strip()
 
-    pending_c = users[cid].get("pending_custom")
-    if pending_c:
-        nums = re.findall(r'\d+', text)
-        profit = None
-        stop = None
-        low = text.lower()
-        if "profit" in low and len(nums) >= 1:
-            profit = int(nums[0])
-            stop = int(nums[1]) if len(nums) > 1 else None
-        elif len(nums) >= 2:
-            profit = int(nums[0])
-            stop = int(nums[1])
-        elif len(nums) == 1:
-            profit = int(nums[0])
-        if profit is not None:
-            users[cid]["custom_targets"][pending_c] = {"profit": profit, "stop": stop}
-            users[cid]["pending_custom"] = None
+    pending = u.get("pending_custom")
+    if pending:
+        nums = [int(n) for n in re.findall(r"\d+", text)]
+        if nums:
+            profit, stop = nums[0], nums[1] if len(nums) > 1 else None
+            if not 1 <= profit <= 99 or (stop is not None and not 1 <= stop < profit):
+                await panel(context, cid, "reply", "Use 1–99, with stop below target. Example: profit 45 stop 20")
+                return
+            u["custom_targets"][pending] = {"profit": profit, "stop": stop}
+            u["pending_custom"] = None
             save_state()
-            stop_txt = f" · stop {stop}%" if stop is not None else ""
-            await update.message.reply_text(f"Set: target {profit}%{stop_txt}")
-        else:
-            await update.message.reply_text("Couldn’t read that. Try: profit 45 stop 20")
-        return
+            await panel(context, cid, "reply", f"Set: target {profit}%" + (f" · stop {stop}%" if stop else ""))
+            return
+        u["pending_custom"] = None  # words = they moved on to a search
 
-    pending_calc = users[cid].get("pending_calc")
-    if pending_calc:
+    ticker = u.get("pending_calc")
+    if ticker:
         cleaned = text.replace("$", "").replace(",", "").strip()
-        if not re.fullmatch(r'\d+(\.\d{1,2})?', cleaned):
-            await update.message.reply_text("Send a dollar amount. Example: 100 or 50.50")
-            return
-        amount = float(cleaned)
-        if amount <= 0 or amount > 100000:
-            await update.message.reply_text("Amount must be between $1 and $100,000.")
-            return
-        ticker = pending_calc
-        users[cid]["pending_calc"] = None
-        save_state()
-        market = market_pool.get(ticker, {})
-        price = get_market_price(market)
-        if price is None or price <= 0:
-            await update.message.reply_text("No price data for that pick right now.")
-            return
-        title = ticker_titles.get(ticker, ticker)
-        custom = users[cid].get("custom_targets", {}).get(ticker)
-        pick = make_pick(ticker, title, price, {"1h": None}, 0, False)
-        target, stop = get_target_and_stop(pick, custom)
-
-        contracts = contracts_for_total(amount, price)
-        entry_fee = kalshi_taker_fee(contracts, price)
-        target_fee = kalshi_taker_fee(contracts, target)
-        stop_fee = kalshi_taker_fee(contracts, stop)
-
-        win_net = contracts * 1.0 - amount
-        lose_net = -amount
-        target_pnl = contracts * target - amount - target_fee
-        stop_pnl = contracts * stop - amount - stop_fee
-
-        if price <= 0.25:
-            risk = "Higher risk"
-        elif price <= 0.40:
-            risk = "Moderate risk"
-        else:
-            risk = "Lower upside"
-
-        sign = lambda n: f"+${n:.0f}" if n >= 0 else f"-${abs(n):.0f}"
-
-        msg = (
-            f"🧮 ${amount:.0f} on {clean_title(title, 40)}\n\n"
-            f"Entry: {price:.0%} · ~{contracts:.0f} contracts\n"
-            f"Fee: ${entry_fee:.2f}\n\n"
-            f"Hold to resolution\n"
-            f"YES: {sign(win_net)}\n"
-            f"NO: {sign(lose_net)}\n\n"
-            f"Trading exit\n"
-            f"Target {target:.0%}: {sign(target_pnl)}\n"
-            f"Stop {stop:.0%}: {sign(stop_pnl)}\n\n"
-            f"Diagnosis: {risk}. Fee is taken from your ${amount:.0f}. Real fill can still shift on spread."
-        )
-        await update.message.reply_text(msg)
-        return
-
-    await update.message.reply_text(f"🔍 Searching: {text}\n(~5-10 sec)")
-    results = search_markets(text)
-    if not results:
-        await update.message.reply_text("No markets found. Try a shorter word.")
-        return
-    lines = [f"Results for {text}\n"]
-    buttons = []
-    for m in results[:4]:
-        ticker = m.get("ticker")
-        title = get_display_title(m)
-        closed = m.get("_closed", False)
-        if closed:
-            lines.append(f"• {title}\n  Previously closed\n")
-            buttons.append([InlineKeyboardButton("🔗", url=build_kalshi_url(m))])
-        else:
+        if re.fullmatch(r"\d+(\.\d{1,2})?", cleaned):
+            amount = float(cleaned)
+            if not 1 <= amount <= 100000:
+                await panel(context, cid, "reply", "Amount must be between $1 and $100,000.")
+                return
+            u["pending_calc"] = None
+            save_state()
+            m = await asyncio.to_thread(refresh_market, ticker) or market_pool.get(ticker, {})
             price = get_market_price(m)
-            if price:
-                pick = make_pick(ticker, title, price, {"1h": None}, 0, False)
-                lines.append(f"• {title}\n  Current: {price:.0%}\n  → {pick['action']}\n")
-            else:
-                lines.append(f"• {title}\n  No price\n")
-            buttons.append([
-                InlineKeyboardButton("📍+ WATCHLIST", callback_data=f"pin:{ticker}"),
-                InlineKeyboardButton("🧮", callback_data=f"calc:{ticker}"),
-                InlineKeyboardButton("🔗", url=build_kalshi_url(m)),
-            ])
-    await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(buttons))
+            if price is None or not 0 < price < 1:
+                await panel(context, cid, "reply", "No price data for that pick right now.")
+                return
+            entry = quote(m, "ask") or price  # you buy at the ask, not the midpoint
+            target, stop = get_target_and_stop(score_market(m), u.get("custom_targets", {}).get(ticker))
+            n = contracts_for_total(amount, entry)
+            sign = lambda x: f"+${x:.0f}" if x >= 0 else f"-${abs(x):.0f}"
+            risk = "Higher risk" if entry <= 0.25 else "Moderate risk" if entry <= 0.40 else "Lower upside"
+            await panel(context, cid, "calc", (
+                f"🧮 ${amount:.0f} on {clean_title(ticker_titles.get(ticker, ticker), 40)}\n\n"
+                f"Entry (ask): {entry:.0%} · ~{n:.0f} contracts\nFee: ${kalshi_taker_fee(n, entry):.2f}\n\n"
+                f"Hold to resolution\nYES: {sign(n - amount)}\nNO: {sign(-amount)}\n\n"
+                f"Trading exit\nTarget {target:.0%}: {sign(n * target - amount - kalshi_taker_fee(n, target))}\n"
+                f"Stop {stop:.0%}: {sign(n * stop - amount - kalshi_taker_fee(n, stop))}\n\n"
+                f"Diagnosis: {risk}. Entry fee is included in your ${amount:.0f}. Fills can shift."))
+            return
+        if re.search(r"\d", text) and len(text) < 8:
+            await panel(context, cid, "reply", "Send a dollar amount. Example: 100 or 50.50")
+            return
+        u["pending_calc"] = None
+
+    await panel(context, cid, "search", f"🔍 Searching: {text}…")
+    results = await asyncio.to_thread(search_markets, text)
+    if not results:
+        await panel(context, cid, "here", "No markets found. Try a shorter word.",
+                    message=SimpleRef(context, cid, u["panels"]["search"]))
+        return
+    lines, buttons = [f"Results for {text}\n"], []
+    for i, m in enumerate(results[:4], 1):
+        t = m.get("ticker")
+        market_pool.setdefault(t, m)
+        title = ticker_titles[t] = get_display_title(m)
+        pick = score_market(m)
+        reason = quality_check({**m, "status": m.get("status", "active")}) or (pick and learned_verdict(pick)[1])
+        if pick:
+            verdict = f"→ Not recommended: {reason}" if reason else f"→ {pick['action']}"
+            lines.append(f"{i}. {title}\nCurrent: {pick['price']:.0%}\n{verdict}\n")
+        else:
+            lines.append(f"{i}. {title}\nNo price\n")
+        buttons.append([InlineKeyboardButton(f"📌 {i}", callback_data=f"pin:{cb(t)}"),
+                        InlineKeyboardButton("🧮", callback_data=f"calc:{cb(t)}"),
+                        InlineKeyboardButton("📋", callback_data=f"proof:{cb(t)}"),
+                        InlineKeyboardButton("🔗", url=build_kalshi_url(m))])
+    await panel(context, cid, "here", "\n".join(lines)[:4096], InlineKeyboardMarkup(buttons),
+                SimpleRef(context, cid, u["panels"]["search"]))
+    save_state()
 
 
 async def picks_of_day(context: ContextTypes.DEFAULT_TYPE = None):
     try:
-        for cid, udata in users.items():
-            if udata.get("skip_next_digest"):
-                udata["skip_next_digest"] = False
-                save_state()
-                return
-        now = datetime.now(timezone.utc)
-        cutoff = now - timedelta(hours=6)
-        recent = []
-        for ticker, hist in price_history.items():
-            moves = [(t, p) for t, p in hist if t >= cutoff]
-            if len(moves) < 2:
-                continue
-            start_p = moves[0][1]
-            end_p = moves[-1][1]
-            if start_p <= 0:
-                continue
-            move_pct = ((end_p - start_p) / start_p) * 100
-            if abs(move_pct) < 3:
-                continue
-            m = market_pool.get(ticker, {})
-            title = get_display_title(m) or ticker
-            recent.append((abs(move_pct), title, end_p, move_pct, moves[-1][0]))
-        recent.sort(key=lambda x: -x[0])
-        if not recent:
-            return
-        lines = ["📊 PICKS OF THE DAY 📊\n"]
-        for _, title, price, move, ts in recent[:3]:
-            tstr = ts.strftime("%I:%M %p")
-            lines.append(f"• {title}\n  Current: {price:.0%} · {move:+.0f}% at {tstr}")
-        await context.bot.send_message(OWNER_CHAT_ID, "\n".join(lines))
+        await send_digest(context, "day", day_digest)
     except Exception as e:
         logger.error(f"Picks of day failed: {e}")
 
 
 async def weekly_best(context: ContextTypes.DEFAULT_TYPE = None):
     try:
-        now = datetime.now(timezone.utc)
-        cutoff = now - timedelta(days=7)
-        best = None
-        best_score = -1
-        for ticker, m in list(market_pool.items()):
-            price = get_market_price(m)
-            if price is None:
-                continue
-            hist = price_history.get(ticker, [])
-            week_moves = [(t, p) for t, p in hist if t >= cutoff]
-            move_pct = 0
-            if len(week_moves) >= 2 and week_moves[0][1] > 0:
-                move_pct = ((week_moves[-1][1] - week_moves[0][1]) / week_moves[0][1]) * 100
-            title = get_display_title(m)
-            pick = make_pick(ticker, title, price, {"1h": move_pct}, 0, False)
-            score = pick["score"] + abs(move_pct)
-            if score > best_score:
-                best_score = score
-                best = (title, price, move_pct, pick)
-        if not best:
-            return
-        title, price, move, pick = best
-        text = (
-            f"🏆 WEEKLY BEST 🏆\n\n"
-            f"{title}\n\n"
-            f"Current: {price:.0%}\n"
-            f"Week move: {move:+.0f}%\n"
-            f"→ {pick['action']}\n"
-            f"Why: {' • '.join(pick['reasons'])}"
-        )
-        await context.bot.send_message(OWNER_CHAT_ID, text)
+        await send_digest(context, "week", week_digest)
     except Exception as e:
         logger.error(f"Weekly best failed: {e}")
 
 
 async def daily_analysis(context: ContextTypes.DEFAULT_TYPE):
+    job_runs["daily"] = f"{eastern_now():%m-%d %I:%M %p}"
     if not OWNER_CHAT_ID:
         return
     try:
@@ -1964,7 +1354,7 @@ async def daily_analysis(context: ContextTypes.DEFAULT_TYPE):
         for m in markets:
             ticker = m.get("ticker")
             price = get_market_price(m)
-            if not ticker or price is None or price < 0.05:
+            if not ticker or price is None or quality_check(m):
                 continue
             title = get_display_title(m)
             close_label, days_left = get_close_info(m)
@@ -1977,14 +1367,763 @@ async def daily_analysis(context: ContextTypes.DEFAULT_TYPE):
         for score, title, price, close_label, days_left, strength in scored[:5]:
             close = f" · {days_left}d" if days_left is not None else ""
             lines.append(f"• {title}\n  {price:.0%} · {strength}{close}")
-        lines.append("\nSector trends:")
-        for cat, scores in sorted(sectors.items()):
-            avg = sum(scores) / len(scores) if scores else 0
-            lines.append(f"  {cat}: {len(scores)} mkts · avg score {avg:.0f}")
-        lines.append(f"\nPool: {len(market_pool)} · Alerts today: {alerts_today}")
         await context.bot.send_message(OWNER_CHAT_ID, "\n".join(lines))
     except Exception as e:
         logger.error(f"Daily analysis failed: {e}")
+
+
+def eastern_now() -> datetime:
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/New_York"))
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=-5)))
+
+
+def in_quiet_hours() -> bool:
+    hour = eastern_now().hour
+    return hour >= QUIET_START or hour < QUIET_END
+
+
+def is_snoozed(udata: dict) -> bool:
+    until = udata.get("snooze_until")
+    try:
+        return bool(until) and datetime.fromisoformat(until) > datetime.now(timezone.utc)
+    except (TypeError, ValueError):
+        return False
+
+
+def to_float(v, default=0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def quote(market: dict, side: str) -> float:
+    """Best yes bid or ask as 0-1. Handles dollar strings and legacy cents."""
+    v = market.get(f"yes_{side}_dollars")
+    if v is not None:
+        return to_float(v)
+    return to_float(market.get(f"yes_{side}")) / 100
+
+
+def is_open(market: dict) -> bool:
+    # Kalshi reports tradable markets as "active"; "open" is only the query filter
+    return market.get("status") in ("active", "open")
+
+
+def cb(ticker: str) -> str:
+    """Telegram rejects callback data over 64 bytes, so long tickers get a short id."""
+    if len(ticker) <= 40:
+        return ticker
+    key = "~" + hashlib.md5(ticker.encode()).hexdigest()[:12]
+    ticker_ids[key] = ticker
+    return key
+
+
+def uncb(value: str) -> str:
+    return ticker_ids.get(value, value)
+
+
+def check_kalshi_status() -> str:
+    return "up" if kalshi_get("/exchange/status", timeout=6) else "down"
+
+
+async def refresh_pool(force=False):
+    """Re-scan Kalshi when data is older than 5 minutes (off the event loop)."""
+    global last_discovery_at
+    if not force and market_pool and time.time() - last_discovery_at < 300:
+        return
+    markets = await asyncio.to_thread(get_entertainment_markets)
+    if markets:
+        update_pool(markets)
+        last_discovery_at = time.time()
+
+
+def released_title(market: dict) -> Optional[str]:
+    text = f"{market.get('title','')} {market.get('ticker','')} {market.get('rules_primary','')}".lower()
+    today = eastern_now().date().isoformat()
+    for name, date in RELEASED_TITLES.items():
+        if name in text and today >= date:
+            return date
+    return None
+
+
+def quality_check(market: dict) -> Optional[str]:
+    """None = good enough to recommend, otherwise the reason it was rejected."""
+    if not is_open(market):
+        return "not open"
+    bid, ask = quote(market, "bid"), quote(market, "ask")
+    if bid <= 0 or ask <= 0:
+        return "no two-sided quote"
+    price = (bid + ask) / 2
+    if price < MIN_PICK_PRICE:
+        return "longshot price"
+    if price > MAX_PICK_PRICE:
+        return "little upside"
+    if ask - bid > MAX_SPREAD + 1e-9:
+        return "wide spread"
+    if to_float(market.get("volume_24h_fp", market.get("volume_24h"))) < MIN_VOLUME_24H:
+        return "thin 24h volume"
+    if to_float(market.get("open_interest_fp", market.get("open_interest"))) < MIN_OPEN_INTEREST:
+        return "low open interest"
+    days = get_close_info(market)[1]
+    if days is not None and days > MAX_DAYS_OUT:
+        return "closes too far out"
+    if price < RELEASED_LONGSHOT and released_title(market):
+        return "cheap contract on released film"
+    return None
+
+
+def parse_time(raw) -> Optional[datetime]:
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def move_points(ticker: str, price: float, minutes: int = 75) -> Optional[float]:
+    """Price change in percentage points over the last ~hour."""
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+    old = [p for t, p in price_history.get(ticker, []) if t >= cutoff]
+    return (price - old[0]) * 100 if old else None
+
+
+def record_price(ticker: str, price: float):
+    now = datetime.now(timezone.utc)
+    hist = price_history.setdefault(ticker, [])
+    hist.append((now, price))
+    price_history[ticker] = [(t, p) for t, p in hist if now - t < timedelta(days=7)][-700:]
+
+
+def score_market(market: dict, extra=None) -> Optional[dict]:
+    """One scoring path for alerts, Fresh Picks, Top, calculator and digests."""
+    ticker = market.get("ticker", "")
+    price = get_market_price(market)
+    if price is None:
+        return None
+    bid, ask = quote(market, "bid"), quote(market, "ask")
+    spread = ask - bid if bid and ask else 0.10
+    vol24 = to_float(market.get("volume_24h_fp", market.get("volume_24h")))
+    total = to_float(market.get("volume_fp", market.get("volume")))
+    opened = parse_time(market.get("open_time"))
+    age = (datetime.now(timezone.utc) - opened).days if opened and opened.tzinfo else 0
+    vol_ratio = min(10.0, max(1.0, vol24 / (total / age))) if age >= 2 and total > 0 else 1.0
+    close_label, days_left = get_close_info(market)
+    oi = to_float(market.get("open_interest_fp", market.get("open_interest")))
+    pick = make_pick(ticker, get_display_title(market), price, {"1h": move_points(ticker, price)}, vol24,
+                     bool(opened) and age <= 3, spread, vol_ratio, days_left, {**(extra or {}), "oi": oi})
+    pick.update(market=market, close_label=close_label, days_left=days_left, spread=spread)
+    return pick
+
+
+def ranked_picks() -> Tuple[List[dict], Dict[str, int]]:
+    picks, rejected = [], {}
+    stats = feature_stats()
+    for m in list(market_pool.values()):
+        reason = quality_check(m)
+        if reason:
+            rejected[reason] = rejected.get(reason, 0) + 1
+            continue
+        pick = score_market(m)
+        if pick:
+            change, block = learned_verdict(pick, stats)
+            if block:
+                rejected[block] = rejected.get(block, 0) + 1
+                record_pick(pick, shadow=True)
+                continue
+            pick["score"] += change
+            picks.append(pick)
+    picks.sort(key=lambda p: -p["score"])
+    return picks, rejected
+
+
+def get_series_info(series: str) -> dict:
+    if series and series not in series_cache:
+        r = kalshi_get(f"/series/{series}", timeout=6)
+        if r:
+            series_cache[series] = r.json().get("series") or {}
+    return series_cache.get(series, {})
+
+
+def shorten(text: str, limit: int) -> str:
+    text = re.sub(r"\s+", " ", text or "").strip()
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "…"
+
+
+def market_series(market: dict) -> str:
+    return market.get("_series") or market.get("series_ticker") or market.get("ticker", "").split("-")[0]
+
+
+def evidence_line(market: dict) -> str:
+    bid, ask = quote(market, "bid"), quote(market, "ask")
+    size = to_float(market.get("yes_ask_size_fp"))
+    line = (f"Bid {bid:.0%} / Ask {ask:.0%} · 24h vol {to_float(market.get('volume_24h_fp')):,.0f}"
+            f" · OI {to_float(market.get('open_interest_fp')):,.0f}")
+    return line + (f" · {size:,.0f} offered at ask" if size else "")
+
+
+def proof_text(market: dict, series: dict, extra: dict) -> str:
+    rules = f"{market.get('rules_primary','')} {market.get('rules_secondary','')}"
+    words = sorted({w for w in ("credited", "uncredited", "cameo", "voice", "archival", "speaking") if re.search(rf"\b{w}", rules.lower())})
+    sources = "\n".join(f"• {s.get('name','Source')}: {s.get('url','')}" for s in series.get("settlement_sources") or []) or "• Not listed by the API. Check the market page."
+    lines = [f"📋 Proof check\n{get_display_title(market)}", evidence_line(market)]
+    if extra.get("depth"):
+        lines.append(f"Book (top 3 levels): {extra['depth'][0]:,.0f} yes bids / {extra['depth'][1]:,.0f} no bids")
+    lines.append(f"\nResolves on (Kalshi’s wording):\n{shorten(market.get('rules_primary'), 900) or 'Not provided'}")
+    if market.get("rules_secondary"):
+        lines.append(f"\nFine print:\n{shorten(market['rules_secondary'], 900)}")
+    if words:
+        lines.append(f"\n⚠️ Rules mention: {', '.join(words)}. Read before buying.")
+    lines.append(f"\nSettlement sources:\n{sources}")
+    if series.get("contract_terms_url"):
+        lines.append(f"Contract terms: {series['contract_terms_url']}")
+    lines.append("\nCredit/appearance: NOT verified by the bot.")
+    if released_title(market):
+        lines.append(f"Film is already out ({released_title(market)}). Check official credits or a trade report first.")
+    return "\n".join(lines)[:4000]
+
+
+def news_url(market: dict) -> str:
+    query = f"{market.get('yes_sub_title','')} {market.get('title','')} Variety OR \"Hollywood Reporter\""
+    return f"https://news.google.com/search?q={requests.utils.quote(query[:150])}"
+
+
+async def panel(context, cid: str, key: str, text: str, kb=None, message=None):
+    """Keep ONE live copy of each screen. Tapped on itself: edit in place. Opened elsewhere: replace the old copy."""
+    ensure_user(cid)
+    panels = users[cid].setdefault("panels", {})
+    old = panels.get(key)
+    if message is not None and (old == message.message_id or key == "here"):
+        try:
+            await message.edit_text(text, reply_markup=kb)
+            return
+        except Exception as e:
+            if "not modified" in str(e).lower():
+                return
+    if old:
+        try:
+            await context.bot.delete_message(cid, old)
+        except Exception:
+            pass  # already deleted or too old
+    sent = await context.bot.send_message(cid, text, reply_markup=kb)
+    panels[key] = sent.message_id
+    save_state()
+
+
+def snooze_keyboard() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(f"{h} hours", callback_data=f"snooze:{h}")] for h in (2, 6, 12, 24)]
+    rows += [[InlineKeyboardButton("Clear snooze", callback_data="snooze:0")],
+             [InlineKeyboardButton("⬅️ Back", callback_data="snooze:back")]]
+    return InlineKeyboardMarkup(rows)
+
+
+def pick_block(pick: dict, number: int) -> str:
+    m = pick["market"]
+    recommended[pick["ticker"]] = thesis_of(pick)
+    record_pick(pick)
+    sources = ", ".join(s.get("name", "") for s in get_series_info(market_series(m)).get("settlement_sources") or [])
+    close = f"Closes: {pick['close_label']} ({pick['days_left']}d)\n" if pick.get("close_label") else ""
+    released = "⚠️ Film is out: confirm credits first\n" if released_title(m) else ""
+    return (f"{number}. {pick['emoji']} {pick['title']}\n"
+            f"Current: {pick['price']:.0%} · {pick['strength']}\n"
+            f"{evidence_line(m)}\n{close}"
+            f"Rule: {shorten(m.get('rules_primary'), 160) or 'not provided'}\n"
+            f"Source: {shorten(sources, 100) or 'see 📋'}\n{released}"
+            f"→ {pick['action']}\n")
+
+
+def pick_row(pick: dict, number: int) -> list:
+    t = cb(pick["ticker"])
+    return [InlineKeyboardButton(f"📌 {number}", callback_data=f"pin:{t}"),
+            InlineKeyboardButton("🧮", callback_data=f"calc:{t}"),
+            InlineKeyboardButton("📋", callback_data=f"proof:{t}"),
+            InlineKeyboardButton("📰", url=news_url(pick["market"])),
+            InlineKeyboardButton("🔗", url=build_kalshi_url(pick["market"]))]
+
+
+def thesis_of(pick: dict) -> dict:
+    """Snapshot of what a recommendation was based on."""
+    m = pick["market"]
+    return {"type": pick["pick_type"], "strength": pick["strength"], "reasons": pick["reasons"],
+            "price": pick["price"], "spread": pick.get("spread", 0),
+            "vol24": to_float(m.get("volume_24h_fp", m.get("volume_24h"))),
+            "move": move_points(pick["ticker"], pick["price"]) or 0,
+            "at": datetime.now(timezone.utc).isoformat()}
+
+
+def broken_reasons(thesis: dict, market: dict, price: float) -> List[str]:
+    """Which of the original supports no longer hold."""
+    out = []
+    bid, ask = quote(market, "bid"), quote(market, "ask")
+    spread = ask - bid if bid and ask else 1.0
+    if spread > MAX_SPREAD + 1e-9 and thesis.get("spread", 1) <= MAX_SPREAD + 1e-9:
+        out.append(f"spread widened ({thesis['spread'] * 100:.0f} → {spread * 100:.0f} pts)" if bid else "buyers have dried up")
+    vol, was = to_float(market.get("volume_24h_fp", market.get("volume_24h"))), thesis.get("vol24", 0)
+    if was and vol < was * 0.5:
+        out.append(f"24h volume fell ({was:,.0f} → {vol:,.0f})")
+    move = move_points(market.get("ticker", ""), price)
+    if thesis.get("move", 0) >= 3 and move is not None and move <= -3:
+        out.append(f"the upward move reversed ({move:+.0f} pts in the last hour)")
+    return out
+
+
+def sell_advice(thesis: dict, entry: float, price: float, peak: float, target: float,
+                stop: Optional[float], market: dict) -> Tuple[int, str, str]:
+    """(level, action, why). Positive level = taking profit, negative = cutting a loss, 0 = hold."""
+    kind = thesis.get("type", "short_hold")
+    name = kind.replace("_", " ")
+    broken = broken_reasons(thesis, market, price)
+    days = get_close_info(market)[1]
+    try:
+        age_hours = (datetime.now(timezone.utc) - datetime.fromisoformat(thesis["at"])).total_seconds() / 3600
+    except (KeyError, ValueError):
+        age_hours = 0
+    why = []
+    if price >= entry:
+        progress = (price - entry) / (target - entry) if target > entry else 0
+        level = 3 if progress >= 0.999 else 2 if progress >= 0.8 else 1 if progress >= 0.5 else 0
+        if level:
+            why.append(f"{min(progress, 9.99):.0%} of the way to the {target:.0%} target")
+        gain, best = price - entry, peak - entry
+        if target > entry and best >= (target - entry) * 0.5 and gain <= best * 0.5:
+            level = max(level, 2)
+            why.append(f"gave back over half its gain (peak {peak:.0%})")
+        if level and broken:
+            level = min(3, level + 1)
+        actions = {
+            "scalp": ["Hold", "Sell half", "Sell three quarters", "Sell all"],
+            "short_hold": ["Hold", "Sell a third", "Sell half", "Sell all"],
+            "long_hold": ["Hold", "Sell a quarter", "Sell half", "Sell three quarters, let the rest ride"],
+        }
+        action = actions.get(kind, actions["short_hold"])[level]
+        if level:
+            why.append("it was a quick trade, so lock gains early" if kind == "scalp"
+                       else "it was a long hold, so keep some for more upside" if kind == "long_hold" and not broken
+                       else f"it was a {name}")
+    else:
+        room = entry - stop if stop is not None else entry * 0.5
+        used = (entry - price) / room if room > 0 else 0
+        level = 3 if used >= 0.999 else 2 if used >= 0.75 else 1 if used >= 0.5 else 0
+        if level:
+            why.append(f"{min(used, 9.99):.0%} of the way to the stop" if stop is not None else "large drop from your price")
+        # weak original support makes a falling pick more urgent
+        if level and (len(broken) >= 2 or (kind == "scalp" and broken)):
+            level = min(3, level + 1)
+        elif not level and len(broken) >= 2:
+            level = 1
+        action = ["Hold", "Don’t add more, watch closely", "Sell half", "Sell all"][level]
+        level = -level
+    if kind == "scalp" and age_hours >= 48 and abs(level) < 2 and price < entry + (target - entry) * 0.5:
+        level, action = -2, "Sell half"
+        why.append("the quick move it was picked for hasn’t happened in 2 days")
+    if level and days is not None and days <= 2:
+        why.append(f"closes in {days}d, little time to recover or run")
+    if broken:
+        why.append("changed since the pick: " + ", ".join(broken))
+    elif level:
+        why.append("spread and volume still support it")
+    return level, action, "; ".join(why)
+
+
+def position(udata: dict, ticker: str, market: dict, price: float):
+    """Advice for one pin, or None if we don't know the pinned price."""
+    entry = udata.get("pin_entries", {}).get(ticker)
+    plan = pin_plan(udata, ticker)
+    if entry is None or not plan:
+        return None
+    state = udata.setdefault("sell_state", {}).setdefault(ticker, {"level": 0, "peak": max(entry, price)})
+    state["peak"] = max(state["peak"], price)
+    thesis = udata.get("theses", {}).get(ticker, {})
+    return state, thesis, sell_advice(thesis, entry, price, state["peak"], plan[0], plan[1], market)
+
+
+def pin_plan(udata: dict, ticker: str) -> Optional[Tuple[float, float]]:
+    """(target, stop) for a pin: custom if set, else the bot's, fixed from the pinned price."""
+    custom = udata.get("custom_targets", {}).get(ticker)
+    if custom and custom.get("profit") is not None:
+        stop = custom.get("stop")
+        return custom["profit"] / 100, None if stop is None else stop / 100
+    saved = udata.get("pin_targets", {}).get(ticker)
+    if saved:
+        return tuple(saved)
+    entry = udata.get("pin_entries", {}).get(ticker)
+    return None if entry is None else get_target_and_stop({"price": entry})
+
+
+def watch_view(cid: str) -> Tuple[str, InlineKeyboardMarkup]:
+    udata = users[cid]
+    tickers = sorted(udata.get("watchlist", set()))
+    if not tickers:
+        return ("🍿 WATCHLIST\n\nNo pins yet.\nTap 📌 on a pick to start.",
+                InlineKeyboardMarkup([[InlineKeyboardButton("🍃 Fresh Picks", callback_data="menu:picks")]]))
+    lines, buttons = [f"🍿 WATCHLIST\nAlerts on moves of {WATCH_MOVE_POINTS:.0f}+ points\n"], []
+    for i, ticker in enumerate(tickers[:12], 1):
+        market = market_pool.get(ticker, {})
+        price = get_market_price(market) if market else None
+        entry = udata.get("pin_entries", {}).get(ticker)
+        custom = udata.get("custom_targets", {}).get(ticker)
+        arrow = "" if price is None or entry is None or price == entry else (" 🔺" if price > entry else " 🔻")
+        close_label, days_left = get_close_info(market) if market else (None, None)
+        plan = pin_plan(udata, ticker)
+        target = "no target yet"
+        if plan:
+            stop = f" · stop {plan[1]:.0%}" if plan[1] is not None else ""
+            target = f"{'Your' if custom else 'Bot'} target {plan[0]:.0%}{stop}"
+        result = f"\nSettled: {market['result'].upper()}" if market.get("result") else ""
+        held = position(udata, ticker, market, price) if price is not None else None
+        if held and not market.get("result"):
+            result = f"\nNow: {held[2][1]}"
+        lines.append(f"{i}. {ticker_titles.get(ticker, ticker)}\n"
+                     f"Current: {'—' if price is None else f'{price:.0%}'}{arrow} · Ent: {'—' if entry is None else f'{entry:.0%}'}\n"
+                     + (f"Closes: {close_label} ({days_left}d)\n" if close_label else "")
+                     + f"→ {target}{result}\n")
+        t = cb(ticker)
+        switch = (InlineKeyboardButton(f"Bot’s {i}", callback_data=f"bot:{t}") if custom
+                  else InlineKeyboardButton(f"Custom {i}", callback_data=f"custom:{t}"))
+        buttons.append([switch, InlineKeyboardButton("🧮", callback_data=f"calc:{t}"),
+                        InlineKeyboardButton("🗑️", callback_data=f"unpin:{t}"),
+                        InlineKeyboardButton("🔗", url=build_kalshi_url(market or {"ticker": ticker}))])
+    if len(tickers) > 12:
+        lines.append(f"+{len(tickers) - 12} more (still monitored)")
+    buttons.append([InlineKeyboardButton("🔁 Refresh", callback_data="refresh:watch"),
+                    InlineKeyboardButton("CLEAR", callback_data="clear:ask")])
+    return "\n".join(lines)[:4096], InlineKeyboardMarkup(buttons)
+
+
+async def check_watchlist(context: ContextTypes.DEFAULT_TYPE = None):
+    """Notify pinned-item price moves, custom target/stop hits and settlements."""
+    job_runs["watchlist"] = f"{eastern_now():%m-%d %I:%M %p}"
+    if in_quiet_hours():
+        return
+    cache = {}
+    changed = False
+    for cid, udata in list(users.items()):
+        if is_snoozed(udata) or not udata.get("watchlist"):
+            continue
+        last = udata.setdefault("watch_last", {})
+        done = udata.setdefault("watch_done", [])
+        notes, rows, updates, finished, levels = [], [], {}, [], {}
+        for ticker in sorted(udata["watchlist"]):
+            if ticker in done:
+                continue
+            if ticker not in cache:
+                cache[ticker] = await asyncio.to_thread(refresh_market, ticker)
+            m = cache[ticker]
+            if not m:
+                continue
+            title = get_display_title(m)
+            if m.get("result") or m.get("status") in ("closed", "determined", "finalized", "settled"):
+                result = f" Result: {m['result'].upper()}" if m.get("result") else ""
+                notes.append(f"🏁 {title}\nTrading closed.{result}")
+                finished.append(ticker)
+                continue
+            price = get_market_price(m)
+            if price is None:
+                continue
+            old = last.get(ticker)
+            if old is None:
+                last[ticker] = old = price
+                changed = True
+            held = position(udata, ticker, m, price)
+            level, action, why = held[2] if held else (0, "Hold", "")
+            sent_level = held[0]["level"] if held else 0
+            # alert when the call gets stronger or flips sides, not every time it repeats
+            escalated = level != 0 and (level * sent_level <= 0 or abs(level) > abs(sent_level))
+            move = (price - old) * 100
+            if not escalated and abs(move) < WATCH_MOVE_POINTS - 1e-9:
+                continue
+            entry = udata.get("pin_entries", {}).get(ticker)
+            text = title
+            if entry is not None:
+                total = round((price - entry) * 100)
+                status = "✅ Looking good" if total > 0 else "⚠️ Looking bad" if total < 0 else "➖ Even"
+                bid = quote(m, "bid")
+                text += (f"\n{status}: {entry:.0%} → {price:.0%} ({total:+d} pts)"
+                         f"\nSell now at about: {f'{bid:.0%}' if bid else 'no buyers'}")
+            if escalated:
+                icon = "💰" if level > 0 else "🛑" if level == -3 else "🔻"
+                text += f"\n{icon} Tier {abs(level)} of 3: {action.upper()}\nWhy: {why}\n(Sell sizes are shares of your original position.)"
+                levels[ticker] = level
+            elif held:
+                text += f"\nCurrent call: {action}"
+            notes.append(text)
+            updates[ticker] = price
+            t = cb(ticker)
+            rows.append([InlineKeyboardButton(f"🧮 {len(notes)}", callback_data=f"calc:{t}"),
+                         InlineKeyboardButton("🔗", url=build_kalshi_url(m))])
+            if len(notes) == 5:
+                break  # the rest go out next run
+        if not notes or not context:
+            continue
+        rows.append([InlineKeyboardButton("🍿 Watchlist", callback_data="menu:watch")])
+        try:
+            await context.bot.send_message(cid, "📌 Watchlist update\n\n" + "\n\n".join(notes)[:4000],
+                                           reply_markup=InlineKeyboardMarkup(rows[-11:]))
+            last.update(updates)   # only after delivery, so a failed send retries
+            for ticker, level in levels.items():
+                udata["sell_state"][ticker]["level"] = level
+            done.extend(finished)
+            changed = True
+        except Exception as e:
+            logger.error(f"Watchlist alert failed: {e}")
+    save_state()  # peaks must persist even when nothing was sent
+
+
+def pick_features(pick: dict) -> List[str]:
+    """The traits of a recommendation that results are compared across."""
+    price = pick.get("price", 0)
+    band = "under 20%" if price < 0.20 else "20-40%" if price < 0.40 else "40-60%" if price < 0.60 else "60%+"
+    kind = pick.get("pick_type", "short_hold").replace("_", " ")
+    tags = set()
+    for r in pick.get("reasons", []):
+        tags.add("price move" if "move" in r else "volume spike" if r.startswith("Vol ") else
+                 "closing soon" if r.startswith("Closes in") else r.lower())
+    feats = [f"type: {kind}", f"price: {band}", f"category: {pick.get('category', 'other')}",
+             f"setup: {kind}, {band}, {pick.get('category', 'other')}"]
+    return feats + [f"signal: {t}" for t in sorted(tags)]
+
+
+def record_pick(pick: dict, shadow: bool = False):
+    """Start grading a recommendation. Shadow = blocked pick, watched so a pattern can recover."""
+    ticker = pick["ticker"]
+    open_alerts = learning_state.setdefault("open_alerts", {})
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=REPICK_DAYS)).isoformat()
+    if ticker in open_alerts or any(r.get("ticker") == ticker and r.get("closed_at", "") > cutoff for r in scored_alerts):
+        return
+    m = pick.get("market", {})
+    target, stop = get_target_and_stop(pick)
+    open_alerts[ticker] = {"price": pick["price"], "entry": quote(m, "ask") or pick["price"], "target": target,
+                           "stop": stop, "type": pick.get("pick_type"), "features": pick_features(pick),
+                           "shadow": shadow, "at": datetime.now(timezone.utc).isoformat()}
+
+
+def net_return(entry: float, exit_price: float, settled: bool) -> float:
+    """Points per contract after fees: bought at the ask, sold at the bid (no fee or spread at settlement)."""
+    fee = 0.07 * entry * (1 - entry) + (0 if settled else 0.07 * exit_price * (1 - exit_price))
+    return round((exit_price - entry - fee) * 100, 2)
+
+
+def update_scored():
+    """Grade open recommendations: target, stop, settlement, or time limit."""
+    open_alerts = learning_state.setdefault("open_alerts", {})
+    for ticker, rec in list(open_alerts.items()):
+        m = refresh_market(ticker)
+        if not m:
+            continue
+        price, result = get_market_price(m), m.get("result")
+        entry = rec.get("entry", rec["price"])
+        outcome, exit_price, settled = None, None, False
+        if result in ("yes", "no"):
+            settled, exit_price = True, 1.0 if result == "yes" else 0.0
+            outcome = "WON" if result == "yes" else "LOST"
+        elif is_open(m) and price is not None:
+            exit_price = quote(m, "bid")
+            days = (datetime.now(timezone.utc) - datetime.fromisoformat(rec["at"])).days
+            if price >= rec["target"]:
+                outcome = "WON"
+            elif price <= rec["stop"]:
+                outcome = "LOST"
+            elif days >= HOLD_DAYS.get(rec.get("type"), 7):
+                outcome = "WON" if net_return(entry, exit_price, False) > 0 else "LOST"
+        if outcome:
+            scored_alerts.append({**rec, "ticker": ticker, "result": outcome,
+                                  "return": net_return(entry, exit_price, settled),
+                                  "closed_at": datetime.now(timezone.utc).isoformat()})
+            open_alerts.pop(ticker)
+
+
+def feature_stats() -> Dict[str, Tuple[int, int, float]]:
+    """feature -> (results, wins, average net return) over the latest results."""
+    totals: Dict[str, list] = {}
+    for r in scored_alerts[-LEARN_WINDOW:]:
+        for f in r.get("features", []):
+            t = totals.setdefault(f, [0, 0, 0.0])
+            t[0] += 1
+            t[1] += r.get("result") == "WON"
+            t[2] += r.get("return", 0)
+    return {f: (n, w, total / n) for f, (n, w, total) in totals.items()}
+
+
+def is_bad(n: int, wins: int, avg: float) -> bool:
+    return n >= MIN_BLOCK_SAMPLE and avg < 0 and wins / n < 0.35
+
+
+def learned_verdict(pick: dict, stats=None) -> Tuple[int, Optional[str]]:
+    """(score change, reason to block) based on how similar picks have done."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=REPICK_DAYS)).isoformat()
+    if any(r.get("ticker") == pick["ticker"] and r.get("result") == "LOST" and r.get("closed_at", "") > cutoff
+           for r in scored_alerts):
+        return 0, "lost on this market recently"
+    stats = feature_stats() if stats is None else stats
+    change = 0.0
+    for f in pick_features(pick):
+        n, wins, avg = stats.get(f, (0, 0, 0))
+        if f.startswith("setup:") and is_bad(n, wins, avg):
+            return 0, "losing setup"
+        if n >= MIN_LEARN_SAMPLE:
+            # trust grows with sample size; penalties can be bigger than rewards
+            change += max(-10, min(4, avg * n / (n + 10)))
+    return int(max(-25, min(10, change))), None
+
+
+def goal_stats() -> List[str]:
+    real = [r for r in scored_alerts if not r.get("shadow")]
+    n = len(real)
+    wins = sum(1 for r in real if r.get("result") == "WON")
+    returns = [r["return"] for r in real if "return" in r]
+    lines = ["📊 Goal tracker",
+             f"Closed: {n}/{UPGRADE_GOAL}",
+             f"Hits {wins} · Losses {n - wins} · Hit rate {wins / n:.0%}" if n else "Hit rate: no results yet",
+             f"Launch bar ({LAUNCH_GOAL}+ closed at {LAUNCH_HIT_RATE:.0%}+): "
+             + ("met" if n >= LAUNCH_GOAL and wins / n >= LAUNCH_HIT_RATE else "not met")]
+    if returns:
+        lines.append(f"Avg per pick after fees: {sum(returns) / len(returns):+.1f} pts")
+    lines.append(f"Open: {sum(1 for r in learning_state.get('open_alerts', {}).values() if not r.get('shadow'))}"
+                 f" · Sent today: {alerts_today}")
+    scored = sorted((v[2], f, v) for f, v in feature_stats().items() if v[0] >= MIN_LEARN_SAMPLE)
+    for avg, f, (count, w, _) in scored[:3]:
+        if avg < 0:
+            tag = "blocked" if f.startswith("setup:") and is_bad(count, w, avg) else "scored down"
+            lines.append(f"Weak ({tag}) {f}: {w}/{count} hits")
+    return lines
+
+
+def welcome_text() -> str:
+    return ("🎬 Welcome to Culture Bot\n\n"
+            "Tracks Kalshi entertainment markets.\n"
+            "Sends clear picks with targets.\n\n"
+            "📌 Watchlist alerts: pin a market and get notified when its price moves "
+            f"{WATCH_MOVE_POINTS:.0f}+ points, hits its target or stop, or closes, with tiered sell suggestions and the reasons.\n"
+            "(Paused while snoozed and 11 PM–7 AM ET.)\n\n"
+            "Search any market.\n"
+            "Tap 🧮 on a pick to see profit or loss.\n\n"
+            "Not financial advice.")
+
+
+def help_text(admin: bool) -> str:
+    text = ("❓ Help\n\n"
+            "Scans Kalshi entertainment markets and sends picks with a price, a target and the evidence.\n\n"
+            "📌 Watchlist alerts\n"
+            f"Pinned markets notify you on {WATCH_MOVE_POINTS:.0f}+ point moves, target/stop hits and closing, and suggest selling in 3 tiers, with reasons.\n\n"
+            "Pick quality bar\n"
+            f"Price {MIN_PICK_PRICE:.0%}–{MAX_PICK_PRICE:.0%}, spread ≤ {MAX_SPREAD * 100:.0f} points, "
+            f"24h volume ≥ {MIN_VOLUME_24H:.0f}, open interest ≥ {MIN_OPEN_INTEREST:.0f}.\n\n"
+            "Labels\n🔐 Short or long hold\n🔪 Big scalp\n🥄 Small scalp\n\n"
+            "Buttons\n📌 pin\n🧮 calculator\n📋 rules, sources and order book\n📰 trade news search\n🔗 Kalshi\n\n"
+            "Settings\nBusy = all picks, Calm = strong only. Snooze pauses alerts.\n\n"
+            "The bot does not verify film credits. Check 📋 before buying.\n\n")
+    if admin:
+        text += ("Admin\n/test — debugger and goal tracker\n"
+                 "Digests (owner only): daily 9 AM, weekly best 9 AM and 6 PM ET\n\n")
+    return text + "Not financial advice."
+
+
+async def show_help(cid: str, context, message=None):
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🍃 Fresh Picks", callback_data="menu:picks")],
+                               [InlineKeyboardButton("🔍 Search", callback_data="menu:search")]])
+    await panel(context, cid, "help", help_text(is_admin(cid)), kb, message)
+
+
+def day_digest() -> Optional[str]:
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=6)
+    movers = []
+    for ticker, m in list(market_pool.items()):
+        points = [p for t, p in price_history.get(ticker, []) if t >= cutoff]
+        if quality_check(m) or len(points) < 2:
+            continue
+        move = (points[-1] - points[0]) * 100
+        if abs(move) >= 3:
+            movers.append((abs(move), get_display_title(m), points[-1], move))
+    if not movers:
+        return None
+    movers.sort(reverse=True)
+    return "📊 PICKS OF THE DAY 📊\n\n" + "\n".join(
+        f"• {title}\n  Current: {price:.0%} · {move:+.0f} pts in 6h" for _, title, price, move in movers[:3])
+
+
+def week_digest() -> Optional[str]:
+    ranked, _ = ranked_picks()
+    if not ranked:
+        return None
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    def week_move(p):
+        points = [v for t, v in price_history.get(p["ticker"], []) if t >= cutoff]
+        return (points[-1] - points[0]) * 100 if len(points) > 1 else 0
+    best = max(ranked, key=lambda p: p["score"] + abs(week_move(p)))
+    return (f"🏆 WEEKLY BEST 🏆\n\n{best['title']}\n\nCurrent: {best['price']:.0%}\n"
+            f"Week move: {week_move(best):+.0f} pts\n→ {best['action']}\nWhy: {' • '.join(best['reasons'])}")
+
+
+async def send_digest(context, key: str, builder, chat_id=None) -> bool:
+    """chat_id set = someone tapped the button. None = scheduled, owner only."""
+    cid = chat_id or OWNER_CHAT_ID
+    ensure_user(cid)
+    if chat_id is None:
+        job_runs[key] = f"{eastern_now():%m-%d %I:%M %p}"
+        if users[cid].get("skip_next_digest"):
+            users[cid]["skip_next_digest"] = False
+            save_state()
+            return False
+        if is_snoozed(users[cid]):
+            return False
+    text = builder()
+    if not text:
+        return False
+    if chat_id is None and users[cid].get(f"last_{key}") == text:
+        return False  # never repeat an identical digest
+    users[cid][f"last_{key}"] = text
+    await panel(context, cid, key, text)
+    return True
+
+
+class SimpleRef:
+    """Lets panel() edit a message we only know by id (the 'Searching…' line)."""
+    def __init__(self, context, chat_id, message_id):
+        self.context, self.chat_id, self.message_id = context, chat_id, message_id
+
+    async def edit_text(self, text, reply_markup=None):
+        await self.context.bot.edit_message_text(text=text, chat_id=self.chat_id,
+                                                 message_id=self.message_id, reply_markup=reply_markup)
+
+
+def run_self_check(job_names: List[str]) -> List[Tuple[bool, str]]:
+    """Everything the bot can verify about itself."""
+    checks = []
+    add = lambda ok, label: checks.append((bool(ok), label))
+    add(check_kalshi_status() == "up", "Kalshi API reachable")
+    add(not last_discovery_error, f"Discovery: {last_discovery_error or 'clean'}")
+    for name, count in series_counts.items():
+        add(count >= 0, f"{name}: {count} open")
+    ranked, rejected = ranked_picks()
+    add(market_pool, f"Pool: {len(market_pool)} markets")
+    add(ranked, f"Quality pass: {len(ranked)}")
+    if rejected:
+        add(True, "Skipped: " + ", ".join(f"{n} {r}" for r, n in rejected.items()))
+    sample = ranked[0]["market"] if ranked else next(iter(market_pool.values()), None)
+    if sample:
+        add(sample.get("rules_primary"), "Resolution rules readable")
+        add(get_series_info(market_series(sample)).get("settlement_sources"), "Settlement source listed")
+        add(get_close_info(sample)[0], "Close date readable")
+        add(get_extra_signals(sample["ticker"]).get("depth") is not None, "Order book readable")
+        add(score_market(sample), "Pick builds")
+    probe = {"ticker": "K" * 80, "title": "probe"}
+    keyboards = [menu_keyboard(), settings_keyboard({}), snooze_keyboard(), build_alert_keyboard(probe["ticker"], probe)]
+    datas = [b.callback_data for k in keyboards for row in k.inline_keyboard for b in row if b.callback_data]
+    add(all(d.startswith(CALLBACK_PREFIXES) for d in datas), "Every button has a handler")
+    add(all(len(d.encode()) <= 64 for d in datas), "Button data within Telegram limit")
+    add(len(help_text(True)) <= 4096, "Help fits in one message")
+    add(save_state(), f"State saves to {STATE_FILE}")
+    add(not str(STATE_FILE).startswith("/tmp"), "Save file is outside /tmp")
+    for job in ("alerts", "watchlist", "daily", "day", "week"):
+        add(job in job_names, f"Job {job}: last ran {job_runs.get(job, 'not yet')}")
+    add(not recent_errors, f"Recent errors: {len(recent_errors)}")
+    return checks
+
+
+async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
+    logger.error(f"Unhandled: {context.error}")
 
 
 def main():
@@ -1992,30 +2131,31 @@ def main():
         raise ValueError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
     load_state()
     ensure_user(OWNER_CHAT_ID)
+    logger.addHandler(ErrorMemory(level=logging.ERROR))
 
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("menu", menu_cmd))
-    app.add_handler(CommandHandler("picks", picks_cmd))
-    app.add_handler(CommandHandler("watchlist", watchlist_cmd))
-    app.add_handler(CommandHandler("settings", settings_cmd))
-    app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("list", list_cmd))
-    app.add_handler(CommandHandler("log", log_cmd))
-    app.add_handler(CommandHandler("stats", stats_cmd))
-    app.add_handler(CommandHandler("top", top_cmd))
-    app.add_handler(CommandHandler("test", test_cmd))
+    for name, fn in (("start", start), ("menu", menu_cmd), ("picks", picks_cmd), ("watchlist", watchlist_cmd),
+                     ("settings", settings_cmd), ("help", help_cmd), ("list", list_cmd), 
+                     ("top", top_cmd), ("test", test_cmd)):
+        app.add_handler(CommandHandler(name, fn))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+    app.add_error_handler(on_error)
 
-    app.job_queue.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=20)
-    app.job_queue.run_daily(daily_analysis, time=datetime.strptime("09:00", "%H:%M").time(), days=(0,1,2,3,4,5,6))
-    app.job_queue.run_repeating(picks_of_day, interval=6 * 3600, first=60)
-    app.job_queue.run_daily(weekly_best, time=datetime.strptime("09:00", "%H:%M").time(), days=(0,1,2,3,4,5,6))
-    app.job_queue.run_daily(weekly_best, time=datetime.strptime("18:00", "%H:%M").time(), days=(0,1,2,3,4,5,6))
-    logger.info("Culture Bot v5.0 started")
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
+    try:
+        from zoneinfo import ZoneInfo
+        eastern = ZoneInfo("America/New_York")
+    except Exception:
+        eastern = timezone(timedelta(hours=-5))
+    jq = app.job_queue
+    jq.run_repeating(check_markets_and_alert, interval=CHECK_INTERVAL * 60, first=20, name="alerts")
+    jq.run_repeating(check_watchlist, interval=WATCH_INTERVAL_MINUTES * 60, first=60, name="watchlist")
+    jq.run_daily(daily_analysis, time=clock(9, 0, tzinfo=eastern), name="daily")
+    jq.run_repeating(picks_of_day, interval=6 * 3600, first=6 * 3600, name="day")
+    for hour in (9, 18):
+        jq.run_daily(weekly_best, time=clock(hour, 0, tzinfo=eastern), name="week")
+    logger.info("Culture Bot v5.1 started")
+    asyncio.set_event_loop(asyncio.new_event_loop())  # required on newer Python versions
     app.run_polling(drop_pending_updates=True)
 
 
