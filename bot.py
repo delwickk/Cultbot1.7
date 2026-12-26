@@ -1,11 +1,12 @@
 """
-Kalshi Culture Bot v5.10.7
-- Stale cooldown fixed (separate stale_history)
-- Fresh bar slightly relaxed + expanded series discovery → more picks
-- /top, /digest, alerts now respect cooldown
-- Fresh Picks rejects Weak picks
-- 12 Entertainment series (up from 5)
-- All v5.10.6 features intact
+Kalshi Culture Bot v5.10.8
+- Sparkline: colored ▲/▼/•
+- Settings: collapsible (one button to expand)
+- Small holds restored
+- Back button on /stats
+- Digest: one tap → Last 6h Movers (no chooser)
+- Loading messages: escalating urgency copy
+- All v5.10.7 intact
 """
 
 import os
@@ -96,7 +97,6 @@ logging.basicConfig(handlers=[handler], level=logging.INFO)
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-# Slightly relaxed from v5.10.6 — 157 markets → ~1 pick was too thin
 MIN_PICK_PRICE = float(os.getenv("MIN_PICK_PRICE", "0.08"))
 MAX_PICK_PRICE = float(os.getenv("MAX_PICK_PRICE", "0.92"))
 MAX_SPREAD = float(os.getenv("MAX_SPREAD", "0.06"))
@@ -275,6 +275,7 @@ def ensure_user(chat_id: str):
             "quiet_hours": "11_7",
             "quiet_custom": None,
             "show_stale": False,
+            "settings_open": False,   # collapsible settings
             "custom_targets": {},
             "pin_entries": {},
             "pending_custom": None,
@@ -577,8 +578,15 @@ def alert_eligible(pick: dict, udata: dict) -> bool:
         return {"none": False, "all": True,
                 "big_only": emoji == "🔪", "small_only": emoji == "🥄"}.get(show_scalps, False)
     if ptype in ("long_hold", "short_hold"):
-        return {"none": False, "all": True,
-                "long_only": ptype == "long_hold"}.get(show_holds, False)
+        if show_holds == "none":
+            return False
+        if show_holds == "all":
+            return True
+        if show_holds == "long_only":
+            return ptype == "long_hold"
+        if show_holds == "small":
+            return ptype == "short_hold"
+        return False
     return False
 
 
@@ -592,7 +600,6 @@ def pick_breaks_quiet(pick: dict) -> bool:
     return False
 
 
-# Expanded from 5 → 12 — finds way more entertainment markets
 KNOWN_SERIES = [
     "KXROLEINPRODUCTIONDOOMSDAY", "KXROLEINPRODUCTION", "KXMOVIECAST",
     "KXPERFORMROLE", "KXSAGAWARDCAST",
@@ -797,7 +804,28 @@ def menu_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
+def settings_summary(udata: dict) -> str:
+    """Short summary shown when settings is collapsed."""
+    busy = "Busy" if udata.get("mode", "busy") == "busy" else "Calm"
+    holds = {"long_only": "Long holds", "small": "Small holds",
+             "all": "All holds", "none": "No holds"}.get(udata.get("show_holds", "long_only"), "?")
+    scalps = {"big_only": "Big scalps", "small_only": "Small scalps",
+              "all": "All scalps", "none": "No scalps"}.get(udata.get("show_scalps", "big_only"), "?")
+    cat = {"everything": "All cats", "actors": "Actors", "awards": "Awards",
+           "movies": "Movies"}.get(udata.get("category_filter", "everything"), "?")
+    price = {"any": "Any price", "under40": "<40%", "30": "<30%", "20": "<20%"}.get(udata.get("price_filter", "any"), "?")
+    qh = udata.get("quiet_hours", "11_7")
+    qh_label = {"11_7": "Quiet 11–7", "off": "Quiet off", "1_7": "Quiet 1–7",
+                "custom": "Quiet custom"}.get(qh, "?")
+    stale = "🍂 Stale ON" if udata.get("show_stale", False) else "🍂 Stale off"
+    return (f"{busy} · {holds} · {scalps}\n"
+            f"{cat} · {price} · {qh_label}\n"
+            f"{stale}")
+
+
 def settings_keyboard(udata: dict) -> InlineKeyboardMarkup:
+    """Collapsible settings. When collapsed, only a summary + Open button.
+    When expanded, full sectioned layout."""
     rows = []
 
     def header(label):
@@ -820,6 +848,7 @@ def settings_keyboard(udata: dict) -> InlineKeyboardMarkup:
     header("─── Holds ───")
     cur = udata.get("show_holds", "long_only")
     opt("holds", cur, "long_only", "Long holds")
+    opt("holds", cur, "small", "Small holds")
     opt("holds", cur, "all", "All holds")
     opt("holds", cur, "none", "No holds")
 
@@ -873,6 +902,27 @@ def settings_keyboard(udata: dict) -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton("⬜️ Snooze", callback_data="set:snooze")])
 
     return InlineKeyboardMarkup(rows)
+
+
+def settings_collapsed_keyboard(udata: dict) -> InlineKeyboardMarkup:
+    """Collapsed settings — just the summary and an Open button."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"{ICON_OPEN} Open settings", callback_data="set:open")],
+    ])
+
+
+def settings_view(cid: str) -> Tuple[str, InlineKeyboardMarkup]:
+    u = users[cid]
+    text = "🔔 <b>Alert settings</b>\n" + hourly_quota_line(cid)
+    if u.get("settings_open"):
+        text += "\n\n<i>Tap {ICON_CLOSE} Close to collapse</i>"
+        kb = settings_keyboard(u)
+        # Prepend a Close button as first row
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"{ICON_CLOSE} Close settings",
+                                                         callback_data="set:close")]] + list(kb.inline_keyboard))
+        return text, kb
+    text += "\n\n" + settings_summary(u)
+    return text, settings_collapsed_keyboard(u)
 
 
 def build_alert_text(pick: dict, close_label: Optional[str], days_left: Optional[int]) -> str:
@@ -938,7 +988,6 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
             if len(recent) >= HOURLY_ALERT_CAP:
                 continue
             sent = udata.setdefault("alerted", {})
-            # Apply per-user cooldown to alert candidates
             eligible = [p for p in fresh if alert_eligible(p, udata)]
             eligible = apply_cooldown(eligible, udata.get("picks_history", []), limit=10)
             batch = []
@@ -982,6 +1031,7 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
 
 
 async def live_loader(context, cid: str, key: str, label: str, message=None, cap_seconds: int = 30):
+    """Escalating loading copy: normal → taking longer → a few more → almost there."""
     start = time.monotonic()
     try:
         while True:
@@ -989,7 +1039,14 @@ async def live_loader(context, cid: str, key: str, label: str, message=None, cap
             elapsed = int(time.monotonic() - start)
             if elapsed >= cap_seconds:
                 return
-            text = f"{label} {elapsed}s"
+            if elapsed < 5:
+                text = f"{label} {elapsed}s"
+            elif elapsed < 15:
+                text = f"{label} {elapsed}s · taking longer than expected"
+            elif elapsed < 25:
+                text = f"{label} {elapsed}s · just a few more seconds"
+            else:
+                text = f"{label} {elapsed}s · almost there"
             try:
                 if message is not None:
                     await message.edit_text(text)
@@ -1019,6 +1076,7 @@ def sparkline_bars(ticker: str, hours: int = 24) -> Optional[str]:
 
 
 def sparkline_colored(ticker: str, hours: int = 24) -> Optional[str]:
+    """Colored sparkline: 🟢▲ up / 🔴▼ down / ⚪• flat."""
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
     pts = [p for t, p in price_history.get(ticker, []) if t >= cutoff]
     if len(pts) < 2:
@@ -1028,10 +1086,10 @@ def sparkline_colored(ticker: str, hours: int = 24) -> Optional[str]:
         return None
     delta = pts[-1] - pts[0]
     if delta > 0.005:
-        return f"▲ {spark}"
+        return f"🟢▲ {spark}"
     if delta < -0.005:
-        return f"▼ {spark}"
-    return f"• {spark}"
+        return f"🔴▼ {spark}"
+    return f"⚪• {spark}"
 
 
 def chart_panel_text(pick: dict) -> str:
@@ -1170,7 +1228,6 @@ def render_picks_body(fresh: List[dict], stale: List[dict], collapsed: bool,
 
 
 def apply_cooldown(pool: List[dict], history: List[str], limit: int = 3) -> List[dict]:
-    """Rotate: skip tickers shown >=PICK_REPEAT_LIMIT times in recent history."""
     out, used = [], set()
     for cand in pool:
         if len(out) == limit:
@@ -1270,17 +1327,14 @@ async def send_picks(chat_id, context, edit_message=None, force_new=False, rende
             return
         u["last_picks_fp"] = fingerprint
         u["last_picks_fp_at"] = now_ts
-        # Record fresh history
         hist = u.setdefault("picks_history", [])
         for p in fresh_chosen:
             hist.append(p["ticker"])
         u["picks_history"] = hist[-PICK_HISTORY_KEEP:]
-        # Record stale history SEPARATELY
         shist = u.setdefault("stale_history", [])
         for p in stale_chosen:
             shist.append(p["ticker"])
         u["stale_history"] = shist[-PICK_HISTORY_KEEP:]
-        # Save snapshot
         u["last_picks_rendered"] = {
             "fresh": [{"ticker": p["ticker"]} for p in fresh_chosen],
             "stale": [{"ticker": p["ticker"], "stale_reason": p.get("stale_reason", "below quality")}
@@ -1351,9 +1405,8 @@ async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
     if is_allowed(cid):
         ensure_user(cid)
-        text = "🔔 <b>Alert settings</b>\n" + hourly_quota_line(cid)
-        await panel(context, cid, "settings", text, settings_keyboard(users[cid]),
-                    parse_mode=ParseMode.HTML)
+        text, kb = settings_view(cid)
+        await panel(context, cid, "settings", text, kb, parse_mode=ParseMode.HTML)
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1363,15 +1416,18 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def digest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Direct /digest → Last 6h Movers (no chooser)."""
     cid = str(update.effective_chat.id)
     if not is_allowed(cid):
         return
     ensure_user(cid)
-    await panel(context, cid, "digest_choose", "📊 <b>Pick a digest</b>",
-                InlineKeyboardMarkup([
-                    [InlineKeyboardButton("📊 Last 6h Movers", callback_data="digest:day")],
-                    [InlineKeyboardButton("🏆 Weekly Best", callback_data="digest:week")],
-                ]), parse_mode=ParseMode.HTML)
+    await panel(context, cid, "digest_day", "📊 Loading digest… 0s")
+    loader = asyncio.create_task(live_loader(context, cid, "digest_day", "📊 Loading digest…"))
+    try:
+        sent = await send_digest(context, "day", day_digest, chat_id=cid)
+    finally:
+        if not loader.done():
+            loader.cancel()
 
 
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1379,7 +1435,9 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(cid):
         return
     ensure_user(cid)
-    await panel(context, cid, "stats", my_stats_text(cid), parse_mode=ParseMode.HTML)
+    text = my_stats_text(cid)
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to menu", callback_data="menu:back")]])
+    await panel(context, cid, "stats", text, kb, parse_mode=ParseMode.HTML)
 
 
 def my_stats_text(cid: str) -> str:
@@ -1490,7 +1548,6 @@ async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await refresh_pool()
         fresh, _, _ = await asyncio.to_thread(ranked_picks_with_stale)
         fresh = [p for p in fresh if passes_filters(p, users[cid]) and p["strength"] != "Weak"]
-        # Apply cooldown to top pick too
         top_choices = apply_cooldown(fresh, users[cid].get("picks_history", []), limit=1)
         digest = [InlineKeyboardButton("📊 Last 6h", callback_data="digest:day"),
                   InlineKeyboardButton("🏆 Weekly", callback_data="digest:week")]
@@ -1498,7 +1555,6 @@ async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text = "⭐ <b>TOP PICK</b>\n\n" + await asyncio.to_thread(pick_block, top_choices[0], 1)
             kb = InlineKeyboardMarkup([pick_row(top_choices[0], 1), digest])
         elif fresh:
-            # Cooldown blocked everything — show best fresh with a note
             text = "⭐ <b>TOP PICK</b>\n\n<i>Your usual top pick is on cooldown — try Fresh Picks for today's rotation.</i>"
             text += "\n\n" + await asyncio.to_thread(pick_block, fresh[0], 1)
             kb = InlineKeyboardMarkup([pick_row(fresh[0], 1), digest])
@@ -1701,15 +1757,17 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif arg == "watch": await send_watchlist(cid, context)
             elif arg == "help": await show_help(cid, context)
             elif arg == "settings":
-                text = "🔔 <b>Alert settings</b>\n" + hourly_quota_line(cid)
-                await panel(context, cid, "settings", text, settings_keyboard(u),
-                            parse_mode=ParseMode.HTML)
+                text, kb = settings_view(cid)
+                await panel(context, cid, "settings", text, kb, parse_mode=ParseMode.HTML)
             elif arg == "search":
                 await panel(context, cid, "prompt", "🔍 <b>What are you looking for?</b>\nExample: harry potter",
                             parse_mode=ParseMode.HTML)
+            elif arg == "back":
+                await panel(context, cid, "menu", "📱 <b>Menu</b>", menu_keyboard(), parse_mode=ParseMode.HTML)
         elif action == "stats":
             await toast()
-            await panel(context, cid, "stats", my_stats_text(cid), parse_mode=ParseMode.HTML)
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to menu", callback_data="menu:back")]])
+            await panel(context, cid, "stats", my_stats_text(cid), kb, parse_mode=ParseMode.HTML)
         elif data == "refresh:picks":
             await toast("Fresh scan…")
             await send_picks(cid, context, edit_message=msg, force_new=True)
@@ -1739,10 +1797,23 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 u["snooze_until"] = (datetime.now(timezone.utc) + timedelta(hours=int(arg))).isoformat()
                 await toast(f"Snoozed {arg}h")
             await toast()
-            await msg.edit_reply_markup(reply_markup=settings_keyboard(u))
+            text, kb = settings_view(cid)
+            await panel(context, cid, "settings", text, kb, parse_mode=ParseMode.HTML)
         elif action == "set":
             kind, _, val = arg.partition(":")
             if kind == "noop":
+                return
+            if kind == "open":
+                u["settings_open"] = True
+                await toast()
+                text, kb = settings_view(cid)
+                await panel(context, cid, "settings", text, kb, msg, parse_mode=ParseMode.HTML)
+                return
+            if kind == "close":
+                u["settings_open"] = False
+                await toast()
+                text, kb = settings_view(cid)
+                await panel(context, cid, "settings", text, kb, msg, parse_mode=ParseMode.HTML)
                 return
             if kind == "quiet":
                 if val == "custom":
@@ -1755,12 +1826,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 u["quiet_hours"] = val
                 u["quiet_custom"] = None
                 await toast("Quiet hours updated")
-                await msg.edit_reply_markup(reply_markup=settings_keyboard(u))
+                text, kb = settings_view(cid)
+                await panel(context, cid, "settings", text, kb, msg, parse_mode=ParseMode.HTML)
                 return
             if kind == "stale":
                 u["show_stale"] = (val == "on")
                 await toast("Stale picks ON" if u["show_stale"] else "Stale picks OFF")
-                await msg.edit_reply_markup(reply_markup=settings_keyboard(u))
+                text, kb = settings_view(cid)
+                await panel(context, cid, "settings", text, kb, msg, parse_mode=ParseMode.HTML)
                 return
             field = {"mode": "mode", "alerts": "alert_mode", "cat": "category_filter",
                      "price": "price_filter", "holds": "show_holds", "scalps": "show_scalps"}.get(kind)
@@ -1773,7 +1846,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await toast("All filters reset to ALL")
                 else:
                     await toast("Updated" if changed else "Already on")
-                await msg.edit_reply_markup(reply_markup=settings_keyboard(u))
+                text, kb = settings_view(cid)
+                await panel(context, cid, "settings", text, kb, msg, parse_mode=ParseMode.HTML)
         elif action == "help":
             await show_help(cid, context)
         await toast()
@@ -2667,7 +2741,7 @@ def welcome_text() -> str:
             "Entertainment market picks for Kalshi — actors, movies, awards.\n\n"
             "🍃 <b>Fresh Picks</b> — best 3 now\n"
             "⭐ <b>Top</b> — today’s best\n"
-            "📊 <b>Digest</b> — 6h movers + weekly\n"
+            "📊 <b>Digest</b> — 6h movers\n"
             "🍿 <b>Watchlist</b> — pin + price alerts\n"
             "🧮 <b>Calc</b> — P&L on any market\n"
             "⚙️ <b>Settings</b> — filters, quiet hours, snooze\n\n"
@@ -2854,7 +2928,8 @@ def run_self_check(job_names: List[str]) -> List[Tuple[bool, str]]:
         add(get_extra_signals(sample["ticker"]).get("depth") is not None, "Order book readable")
         add(score_market(sample), "Pick builds")
     probe = {"ticker": "K" * 80, "title": "probe"}
-    keyboards = [menu_keyboard(), settings_keyboard({}), snooze_keyboard(), build_alert_keyboard(probe["ticker"], probe)]
+    keyboards = [menu_keyboard(), settings_keyboard({}), settings_collapsed_keyboard({}),
+                 snooze_keyboard(), build_alert_keyboard(probe["ticker"], probe)]
     datas = [b.callback_data for k in keyboards for row in k.inline_keyboard for b in row if b.callback_data]
     bad = [d for d in datas if not d.startswith(CALLBACK_PREFIXES)]
     if bad:
@@ -2916,7 +2991,7 @@ def main():
     jq.run_repeating(picks_of_day, interval=6 * 3600, first=6 * 3600, name="day")
     for hour in (9, 18):
         jq.run_daily(weekly_best, time=clock(hour, 0, tzinfo=eastern), name="week")
-    logger.info("Culture Bot v5.10.7 started")
+    logger.info("Culture Bot v5.10.8 started")
     asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling(drop_pending_updates=True)
 
