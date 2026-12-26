@@ -1,7 +1,7 @@
 """
-Kalshi Culture Bot v5.10.1
-Conflict window = 2 min, quiet-hours buttons registered, stray print removed,
-🟩 on / ⬜️ off / 🟦 snooze palette, ⏏️/⏺️ toggles, live loaders
+Kalshi Culture Bot v5.10.2
+Full clean build: stats: prefix registered, conflict 2-min window,
+quiet-hours toggle, 🟩/⬜️/🟦 palette, ⏏️/⏺️ toggles, live loaders
 """
 
 import os
@@ -103,7 +103,7 @@ WATCH_MOVE_POINTS = float(os.getenv("WATCH_MOVE_POINTS", "3"))
 WATCH_INTERVAL_MINUTES = int(os.getenv("WATCH_INTERVAL_MINUTES", "5"))
 CALLBACK_PREFIXES = ("pin:", "unpin:", "bot:", "custom:", "preset:", "manual:", "calc:", "proof:",
                      "refresh:", "clear:", "test:", "digest:", "menu:", "set:", "snooze:", "help:",
-                     "chart:", "moves:", "rules:", "hideall:", "showall:", "more:", "quiet:")
+                     "chart:", "moves:", "rules:", "hideall:", "showall:", "more:", "quiet:", "stats:")
 series_cache: Dict[str, dict] = {}
 ticker_ids: Dict[str, str] = {}
 job_runs: Dict[str, str] = {}
@@ -133,7 +133,7 @@ ICON_CLOSE = "⏺️"
 
 ALWAYS_FIRE_MOVE = 5.0
 ALWAYS_FIRE_CLOSE_DAYS = 6
-CONFLICT_WINDOW_SECONDS = 120  # only count conflicts from the last 2 minutes
+CONFLICT_WINDOW_SECONDS = 120
 
 
 def is_benign_error(msg: str) -> bool:
@@ -162,13 +162,12 @@ def dedup_errors() -> List[str]:
 
 
 def _conflict_recent() -> bool:
-    """True only if a conflict message appeared in the last 2 minutes."""
     now = datetime.now(timezone.utc)
     for e in recent_errors:
         if not any(p in e.lower() for p in CONFLICT_PATTERNS):
             continue
         try:
-            ts_str = e.split(" UTC ", 1)[0]  # "12-26 03:04"
+            ts_str = e.split(" UTC ", 1)[0]
             year = now.year
             ts = datetime.strptime(f"{year}-{ts_str}", "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
             if (now - ts).total_seconds() < CONFLICT_WINDOW_SECONDS:
@@ -2528,10 +2527,6 @@ def self_heal() -> List[str]:
             user_alert_counts[cid] = kept
     if trimmed:
         fixed.append(f"Trimmed {trimmed} stale alert-count entries")
-    # Purge old conflict messages from the buffer
-    recent_errors.__init__(deque(
-        [e for e in recent_errors if not any(p in e.lower() for p in CONFLICT_PATTERNS) or "CONFLICT" not in e],
-        maxlen=20))
     return fixed
 
 
@@ -2621,7 +2616,7 @@ def main():
     jq.run_repeating(picks_of_day, interval=6 * 3600, first=6 * 3600, name="day")
     for hour in (9, 18):
         jq.run_daily(weekly_best, time=clock(hour, 0, tzinfo=eastern), name="week")
-    logger.info("Culture Bot v5.10.1 started")
+    logger.info("Culture Bot v5.10.2 started")
     asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling(drop_pending_updates=True)
 
