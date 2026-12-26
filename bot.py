@@ -1,12 +1,18 @@
 """
-Kalshi Culture Bot v5.10.9
-- + button replaces ⋯ More
-- Back button on picks/chart re-renders (no refetch)
-- Chart button hidden when no sparkline data
-- Stale picks fixed — no longer filtered by strict passes_filters
-- "Show latest pick" fallback when nothing passes
-- Diagnosis = why bot recommends; Rules = Kalshi rules
-- /test clocks: chart, stale, back buttons, rules, diagnosis
+Kalshi Culture Bot v5.10.10
+Trust pass:
+- SFUSD filter — drop generic homepages as sources
+- Hide released-film picks from Fresh
+- Stale action = "Speculative — watch only"
+- Diagnosis: no raw score, no duplicate action
+- "Bot skipped because:" prefix for stale
+- "Credits may not be final" wording
+- "Kalshi does not publish a source" fallback
+- Price <1% shows "<1%"
+- Auto-remove settled watchlist after 3 days
+- /stats: break-even, split empty messages
+- /top: fallback always offers Fresh Picks
+- All v5.10.9 intact
 """
 
 import os
@@ -152,7 +158,23 @@ RELAXED_SPREAD = 0.08
 RELAXED_VOL = 50
 RELAXED_OI = 100
 
-CHART_MIN_POINTS = 2   # sparkline needs this many points
+CHART_MIN_POINTS = 2
+
+# Trust: generic homepage patterns — dropped as settlement sources unless in title
+GENERIC_SOURCE_URLS = (
+    ".edu/", ".com/", ".org/", ".gov/", ".net/", ".io/",
+    "wikipedia.org",
+)
+SETTLED_WATCHLIST_KEEP_DAYS = 3
+
+
+def fmt_pct(price: float) -> str:
+    """Render price with <1% guard."""
+    if price is None:
+        return "—"
+    if 0 < price < 0.01:
+        return "<1%"
+    return f"{price:.0%}"
 
 
 def is_benign_error(msg: str) -> bool:
@@ -929,7 +951,7 @@ def build_alert_text(pick: dict, close_label: Optional[str], days_left: Optional
     return (
         f"{pick['emoji']} <b>{pick['pick_type'].replace('_', ' ').upper()}</b>\n\n"
         f"{pick['title']}{new}\n\n"
-        f"<b>{pick['price']:.0%}</b> · {pick['strength']}\n"
+        f"<b>{fmt_pct(pick['price'])}</b> · {pick['strength']}\n"
         f"{close_line}"
         f"→ {pick['action']}\n"
         f"{' · '.join(pick['reasons'])}"
@@ -1107,7 +1129,7 @@ def chart_panel_text(pick: dict) -> str:
     return (f"📈 <b>24h Chart</b>\n{short_title(pick['title'], 60)}\n\n"
             f"<code>{spark}</code>\n"
             f"{direction} <b>{delta:+.0f} pts</b>\n"
-            f"Low {min(pts):.0%} · High {max(pts):.0%} · Now <b>{pts[-1]:.0%}</b>")
+            f"Low {fmt_pct(min(pts))} · High {fmt_pct(max(pts))} · Now <b>{fmt_pct(pts[-1])}</b>")
 
 
 def calc_moves_grid(amount: float, entry: float, contracts: float) -> str:
@@ -1174,15 +1196,15 @@ def render_picks_body(fresh: List[dict], stale: List[dict], collapsed: bool,
         lines = ["🍃 <b>Fresh Picks</b> · <i>hidden</i>\n"]
         if fresh:
             top = fresh[0]
-            lines.append(f"⭐ <b>Top</b>: {short_title(top['title'], 60)} · <b>{top['price']:.0%}</b>\n")
+            lines.append(f"⭐ <b>Top</b>: {short_title(top['title'], 60)} · <b>{fmt_pct(top['price'])}</b>\n")
             for i, p in enumerate(fresh, 1):
                 lines.append(f"{i}. {p['emoji']} {short_title(p['title'], 60)}{new_marker(p['ticker'], p['market'])}")
-                lines.append(f"   <b>{p['price']:.0%}</b> · {p['strength']} · {p['pick_type'].replace('_', ' ')}")
+                lines.append(f"   <b>{fmt_pct(p['price'])}</b> · {p['strength']} · {p['pick_type'].replace('_', ' ')}")
         if stale:
             lines.append(f"\n{ICON_STALE} <b>Stale</b> · <i>{len(stale)} (not counted in stats)</i>")
             for i, p in enumerate(stale, len(fresh) + 1):
                 lines.append(f"{i}. {ICON_STALE} {short_title(p['title'], 60)}")
-                lines.append(f"   <b>{p['price']:.0%}</b> · <i>{p.get('stale_reason', 'below quality')}</i>")
+                lines.append(f"   <b>{fmt_pct(p['price'])}</b> · <i>{p.get('stale_reason', 'below quality')}</i>")
         lines.append(f"\n<i>Tap {ICON_OPEN} Open all to expand</i>")
         return "\n".join(lines)
 
@@ -1201,9 +1223,9 @@ def render_picks_body(fresh: List[dict], stale: List[dict], collapsed: bool,
         released = "⚠️ <i>Film is out — confirm credits</i>\n" if released_title(m) else ""
         lines.append(
             f"{i}. {p['emoji']} {short_title(p['title'], 70)}{new_marker(t, m)}\n"
-            f"<b>{p['price']:.0%}</b> · {p['strength']}\n"
+            f"<b>{fmt_pct(p['price'])}</b> · {p['strength']}\n"
             f"{spark_line}"
-            f"Bid {quote(m,'bid'):.0%} / Ask {quote(m,'ask'):.0%} · vol {to_float(m.get('volume_24h_fp')):,.0f}\n"
+            f"Bid {fmt_pct(quote(m,'bid'))} / Ask {fmt_pct(quote(m,'ask'))} · vol {to_float(m.get('volume_24h_fp')):,.0f}\n"
             f"{close}"
             f"{rule_line}{released}"
             f"→ {p['action']}"
@@ -1220,10 +1242,10 @@ def render_picks_body(fresh: List[dict], stale: List[dict], collapsed: bool,
             reason_txt = p.get("stale_reason", "below quality")
             lines.append(
                 f"{i}. {ICON_STALE} {short_title(p['title'], 70)}\n"
-                f"<b>{p['price']:.0%}</b> · <i>weak</i>\n"
-                f"<b>Why not fresh:</b> {reason_txt}\n"
+                f"<b>{fmt_pct(p['price'])}</b> · <i>weak</i>\n"
+                f"<b>Bot skipped because:</b> {reason_txt}\n"
                 f"{close}"
-                f"→ <i>Speculative · {p['action']}</i>"
+                f"→ <i>Speculative — watch only</i>"
             )
             lines.append("")
     return "\n".join(lines).strip()
@@ -1273,7 +1295,6 @@ def build_pick_buttons(u: dict, fresh: List[dict], stale: List[dict],
             controls.append(InlineKeyboardButton(f"{ICON_CLOSE} Close all", callback_data="hideall:"))
     controls.append(InlineKeyboardButton("🔄 New Picks", callback_data="refresh:picks"))
     buttons.append(controls)
-    # "Show latest pick" fallback when nothing shown + user has show_stale
     if not fresh and not stale and u.get("show_stale", False):
         buttons.append([InlineKeyboardButton("📌 Show latest pick",
                                              callback_data="show_latest:")])
@@ -1321,11 +1342,13 @@ async def send_picks(chat_id, context, edit_message=None, force_new=False, rende
     try:
         await refresh_pool(force=True)
         fresh_pool, stale_pool, rejected = await asyncio.to_thread(ranked_picks_with_stale)
-        fresh_filtered = [p for p in fresh_pool if passes_filters(p, u) and p["strength"] != "Weak"]
+        # Filter out released-film picks from fresh entirely (trust fix)
+        fresh_filtered = [p for p in fresh_pool
+                          if passes_filters(p, u) and p["strength"] != "Weak"
+                          and not released_title(p.get("market", {}))]
         fresh_chosen = apply_cooldown(fresh_filtered, u.get("picks_history", []), limit=3)
         stale_chosen = []
         if u.get("show_stale", False) and len(fresh_chosen) < 3:
-            # Stale uses relaxed filter + strength check ONLY — not strict passes_filters
             stale_filtered = [p for p in stale_pool
                               if p["strength"] != "Weak" and p["score"] >= 15]
             need = 3 - len(fresh_chosen)
@@ -1371,12 +1394,13 @@ async def send_picks(chat_id, context, edit_message=None, force_new=False, rende
 
 
 async def show_latest_pick(chat_id: str, context, message=None):
-    """Force-show the single best fresh pick even if on cooldown."""
     cid = str(chat_id)
     ensure_user(cid)
     u = users[cid]
     fresh_pool, _, rejected = await asyncio.to_thread(ranked_picks_with_stale)
-    fresh_filtered = [p for p in fresh_pool if passes_filters(p, u) and p["strength"] != "Weak"]
+    fresh_filtered = [p for p in fresh_pool
+                      if passes_filters(p, u) and p["strength"] != "Weak"
+                      and not released_title(p.get("market", {}))]
     if not fresh_filtered:
         await panel(context, cid, "picks",
                     "🍃 <b>Fresh Picks</b>\n\n<i>Still nothing available. Try widening filters.</i>",
@@ -1490,13 +1514,18 @@ def my_stats_text(cid: str) -> str:
     if n_closed:
         lines.append(f"Hits <b>{wins}/{n_closed}</b> ({hit:.0f}%)")
         avg = sum(r for _, r in closed) / n_closed
-        lines.append(f"Avg return: <b>{avg:+.1f} pts</b>")
+        if abs(avg) < 0.05:
+            lines.append("Avg return: <b>break-even</b>")
+        else:
+            lines.append(f"Avg return: <b>{avg:+.1f} pts</b>")
         best = max(closed, key=lambda x: x[1])
         worst = min(closed, key=lambda x: x[1])
         lines.append(f"Best: <b>{short_title(ticker_titles.get(best[0], best[0]), 40)}</b> {best[1]:+.0f}")
         lines.append(f"Worst: <b>{short_title(ticker_titles.get(worst[0], worst[0]), 40)}</b> {worst[1]:+.0f}")
+    elif wl:
+        lines.append(f"<i>{len(wl)} pin(s) — none closed yet</i>")
     else:
-        lines.append("<i>No closed pins yet — pin some markets first.</i>")
+        lines.append("<i>No pins yet — tap 📌 on a pick to start.</i>")
     lines.append(f"\n<i>Updated {eastern_now():%I:%M %p} ET</i>")
     return "\n".join(lines)
 
@@ -1518,7 +1547,7 @@ async def refresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     title = get_display_title(m)
     if price is not None:
         await update.message.reply_text(
-            f"🔄 Refreshed\n\n<b>{short_title(title, 80)}</b>\nPrice: <b>{price:.0%}</b>",
+            f"🔄 Refreshed\n\n<b>{short_title(title, 80)}</b>\nPrice: <b>{fmt_pct(price)}</b>",
             parse_mode=ParseMode.HTML)
     else:
         await update.message.reply_text(f"🔄 Refreshed {ticker} (no price)")
@@ -1566,10 +1595,12 @@ async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         await refresh_pool()
         fresh, _, _ = await asyncio.to_thread(ranked_picks_with_stale)
-        fresh = [p for p in fresh if passes_filters(p, users[cid]) and p["strength"] != "Weak"]
+        fresh = [p for p in fresh if passes_filters(p, users[cid]) and p["strength"] != "Weak"
+                 and not released_title(p.get("market", {}))]
         top_choices = apply_cooldown(fresh, users[cid].get("picks_history", []), limit=1)
         digest = [InlineKeyboardButton("📊 Last 6h", callback_data="digest:day"),
                   InlineKeyboardButton("🏆 Weekly", callback_data="digest:week")]
+        fresh_btn = [InlineKeyboardButton("🍃 Fresh Picks", callback_data="menu:picks")]
         if top_choices:
             text = "⭐ <b>TOP PICK</b>\n\n" + await asyncio.to_thread(pick_block, top_choices[0], 1)
             kb = InlineKeyboardMarkup([pick_row(top_choices[0], 1), digest])
@@ -1578,8 +1609,8 @@ async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text += "\n\n" + await asyncio.to_thread(pick_block, fresh[0], 1)
             kb = InlineKeyboardMarkup([pick_row(fresh[0], 1), digest])
         else:
-            text, kb = ("⭐ <b>Top pick unavailable</b>\n\n<i>Nothing passes your filters right now.</i>",
-                        InlineKeyboardMarkup([digest]))
+            text = "⭐ <b>Top pick unavailable</b>\n\n<i>Nothing passes your filters right now.</i>"
+            kb = InlineKeyboardMarkup([fresh_btn, digest])
         loader.cancel()
         await panel(context, cid, "top", text, kb, parse_mode=ParseMode.HTML)
     finally:
@@ -1624,7 +1655,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_latest_pick(cid, context, message=msg)
             return
         if action == "chart_close":
-            # Close chart — re-render picks from cached snapshot (no refetch)
             await toast()
             if u.get("last_picks_rendered"):
                 await send_picks(cid, context, edit_message=msg, render_only=True)
@@ -2007,11 +2037,11 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 ])
                 await panel(context, cid, "calc", (
                     f"🧮 <b>${amount:.2f}</b> · {short_title(ticker_titles.get(ticker, ticker), 40)}\n\n"
-                    f"Entry <b>{entry:.0%}</b> · ~<b>{n:.0f}</b> contracts\n"
+                    f"Entry <b>{fmt_pct(entry)}</b> · ~<b>{n:.0f}</b> contracts\n"
                     f"Fee <b>${kalshi_taker_fee(n, entry):.2f}</b>\n\n"
                     f"<b>GO YES</b> or <b>GO NO</b>?\n"
-                    f"Target <b>{target:.0%}</b>: {sign(n * target - amount - kalshi_taker_fee(n, target))}\n"
-                    f"Stop <b>{stop:.0%}</b>: {sign(n * stop - amount - kalshi_taker_fee(n, stop))}\n\n"
+                    f"Target <b>{fmt_pct(target)}</b>: {sign(n * target - amount - kalshi_taker_fee(n, target))}\n"
+                    f"Stop <b>{fmt_pct(stop)}</b>: {sign(n * stop - amount - kalshi_taker_fee(n, stop))}\n\n"
                     f"Resolution — YES: {sign(n - amount)} · NO: {sign(-amount)}\n"
                     f"<i>{risk}. Fee included. Fills can shift.</i>"),
                     moves_kb, parse_mode=ParseMode.HTML)
@@ -2044,7 +2074,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             mk = new_marker(t, m)
             if pick:
                 verdict = f"✗ {reason}" if reason else f"→ {pick['action']}"
-                lines.append(f"{i}. {short_title(title, 70)}{mk}\n<b>{pick['price']:.0%}</b> · {verdict}\n")
+                lines.append(f"{i}. {short_title(title, 70)}{mk}\n<b>{fmt_pct(pick['price'])}</b> · {verdict}\n")
             else:
                 lines.append(f"{i}. {short_title(title, 70)}{mk}\n<i>No price</i>\n")
             buttons.append([InlineKeyboardButton(f"📌 {i}", callback_data=f"pin:{cb(t)}"),
@@ -2096,7 +2126,7 @@ async def pre_close_reminder(context: ContextTypes.DEFAULT_TYPE):
                 pl = (price - entry) * 100
                 pnl_pct = pl / (entry * 100) * 100 if entry else 0
                 text = (f"⏰ <b>Closes in 24h</b>\n{short_title(get_display_title(m), 60)}\n\n"
-                        f"<b>{price:.0%}</b> · entry {entry:.0%}\n"
+                        f"<b>{fmt_pct(price)}</b> · entry {fmt_pct(entry)}\n"
                         f"P&L <b>{pl:+.0f} pts</b> ({pnl_pct:+.1f}%)")
                 try:
                     await context.bot.send_message(cid, text, parse_mode=ParseMode.HTML,
@@ -2130,7 +2160,7 @@ async def check_saved_searches(context: ContextTypes.DEFAULT_TYPE):
                     await context.bot.send_message(
                         cid,
                         f"🔔 <b>Saved: {q}</b>\nNew market opened\n\n"
-                        f"{short_title(get_display_title(m), 60)}\n<b>{get_market_price(m) or 0:.0%}</b>\n",
+                        f"{short_title(get_display_title(m), 60)}\n<b>{fmt_pct(get_market_price(m) or 0)}</b>\n",
                         parse_mode=ParseMode.HTML,
                         reply_markup=InlineKeyboardMarkup([[
                             InlineKeyboardButton("📌", callback_data=f"pin:{cb(t)}"),
@@ -2165,7 +2195,7 @@ async def daily_analysis(context: ContextTypes.DEFAULT_TYPE):
         lines = ["☀️ <b>GOOD MORNING</b>\n"]
         for score, title, price, close_label, days_left, strength in scored[:3]:
             close = f" · {days_left}d" if days_left is not None else ""
-            lines.append(f"• {short_title(title, 60)}\n  <b>{price:.0%}</b> · {strength}{close}")
+            lines.append(f"• {short_title(title, 60)}\n  <b>{fmt_pct(price)}</b> · {strength}{close}")
         await context.bot.send_message(OWNER_CHAT_ID, "\n".join(lines), parse_mode=ParseMode.HTML)
     except Exception as e:
         logger.error(f"Daily analysis failed: {e}")
@@ -2388,27 +2418,47 @@ def market_series(market: dict) -> str:
 def evidence_line(market: dict) -> str:
     bid, ask = quote(market, "bid"), quote(market, "ask")
     size = to_float(market.get("yes_ask_size_fp"))
-    line = (f"Bid {bid:.0%} / Ask {ask:.0%} · vol {to_float(market.get('volume_24h_fp')):,.0f}"
+    line = (f"Bid {fmt_pct(bid)} / Ask {fmt_pct(ask)} · vol {to_float(market.get('volume_24h_fp')):,.0f}"
             f" · OI {to_float(market.get('open_interest_fp')):,.0f}")
     return line + (f" · {size:,.0f} at ask" if size else "")
 
 
+def real_sources(sources, market):
+    """Filter out generic homepages unless the source name appears in the title."""
+    out = []
+    title = (market.get("title") or "").lower()
+    sub = (market.get("yes_sub_title") or "").lower()
+    full = title + " " + sub
+    for s in sources or []:
+        url = (s.get("url") or "").lower()
+        name = (s.get("name") or "").lower()
+        is_homepage = any(url.endswith(g) for g in GENERIC_SOURCE_URLS)
+        in_title = name and any(tok in full for tok in name.split() if len(tok) > 3)
+        if is_homepage and not in_title:
+            continue
+        out.append(s)
+    return out
+
+
 def diagnosis_text(pick: dict) -> str:
-    """Why the bot recommends this pick — score breakdown."""
+    """Why the bot recommends this pick — score breakdown, no raw score, no duplicate action."""
     m = pick["market"]
     ticker = pick["ticker"]
     rules = f"{m.get('rules_primary','')} {m.get('rules_secondary','')}".lower()
     words = sorted({w for w in ("credited", "uncredited", "cameo", "voice", "archival", "speaking")
                     if re.search(rf"\b{w}", rules)})
-    sources = "\n".join(f"• {s.get('name','Source')}: {s.get('url','')}"
-                        for s in get_series_info(market_series(m)).get("settlement_sources") or []) or "• <i>Not listed</i>"
+    series = get_series_info(market_series(m))
+    srcs = real_sources(series.get("settlement_sources"), m)
+    if srcs:
+        sources = "\n".join(f"• {s.get('name','Source')}: {s.get('url','')}" for s in srcs)
+    else:
+        sources = "• <i>Kalshi does not publish a source — check the market page</i>"
     lines = [
         f"🩺 <b>Diagnosis</b>\n{get_display_title(m)}{new_marker(ticker, m)}\n",
-        f"<b>Recommendation:</b> {pick['action']}",
-        f"<b>Score:</b> {pick['score']} · <b>Strength:</b> {pick['strength']} · <b>Type:</b> {pick['pick_type'].replace('_', ' ')}",
-        f"<b>Price:</b> {pick['price']:.0%} · <b>Spread:</b> {pick.get('spread', 0) * 100:.1f}pt",
+        f"<b>Strength:</b> {pick['strength']} · <b>Type:</b> {pick['pick_type'].replace('_', ' ')}",
+        f"<b>Price:</b> {fmt_pct(pick['price'])} · <b>Spread:</b> {pick.get('spread', 0) * 100:.1f}pt",
         "",
-        f"<b>Why this pick:</b>",
+        f"<b>Why the bot picked this:</b>",
     ]
     for r in pick["reasons"]:
         lines.append(f"• {r}")
@@ -2417,15 +2467,15 @@ def diagnosis_text(pick: dict) -> str:
     lines.append(evidence_line(m))
     if words:
         lines.append(f"\n⚠️ Kalshi rules mention <b>{', '.join(words)}</b>")
-    lines.append(f"\n<b>Sources:</b>\n{sources}")
-    lines.append("\n<i>Credits not verified by bot</i>")
+    lines.append(f"\n<b>Settlement sources:</b>\n{sources}")
+    lines.append("\n<i>Credits may not be final — check 📋 before buying</i>")
     if released_title(m):
         lines.append(f"⚠️ <i>Film already out ({released_title(m)})</i>")
     return "\n".join(lines)[:4000]
 
 
 def kalshi_rules_text(market: dict, series: dict) -> str:
-    """Just the Kalshi settlement rules + sources — no scoring/reasoning."""
+    """Just the Kalshi settlement rules + filtered sources."""
     lines = [f"📋 <b>Kalshi rules</b>\n{get_display_title(market)}",
              f"<i>Ticker:</i> <code>{market.get('ticker', '')}</code>\n"]
     rp = market.get("rules_primary")
@@ -2436,20 +2486,15 @@ def kalshi_rules_text(market: dict, series: dict) -> str:
         lines.append(f"\n<b>Fine print:</b>\n{shorten(rs, 900)}")
     if not rp and not rs:
         lines.append("<i>No rules text on file.</i>")
-    sources = "\n".join(f"• {s.get('name','Source')}: {s.get('url','')}"
-                        for s in series.get("settlement_sources") or [])
-    if sources:
-        lines.append(f"\n<b>Settlement sources:</b>\n{sources}")
+    srcs = real_sources(series.get("settlement_sources"), market)
+    if srcs:
+        lines.append(f"\n<b>Settlement sources:</b>\n" +
+                     "\n".join(f"• {s.get('name','Source')}: {s.get('url','')}" for s in srcs))
+    else:
+        lines.append("\n<b>Settlement sources:</b>\n<i>Kalshi does not publish a source — check the market page</i>")
     if series.get("contract_terms_url"):
         lines.append(f"\n<b>Contract terms:</b> {series['contract_terms_url']}")
     return "\n".join(lines)[:4000]
-
-
-def proof_text(market: dict, series: dict, extra: dict) -> str:
-    """Legacy — kept for /test sample check only."""
-    return diagnosis_text(score_market(market) or {"market": market, "ticker": market.get("ticker", ""),
-                                                    "price": 0, "score": 0, "strength": "Weak",
-                                                    "pick_type": "short_hold", "action": "", "reasons": []})
 
 
 def news_url(market: dict) -> str:
@@ -2496,7 +2541,7 @@ def pick_block(pick: dict, number: int) -> str:
     spark = sparkline_colored(pick["ticker"], 24)
     spark_line = f"<code>{spark}</code>\n" if spark else ""
     return (f"{number}. {pick['emoji']} {short_title(pick['title'], 70)}{mk}\n"
-            f"<b>{pick['price']:.0%}</b> · {pick['strength']}\n"
+            f"<b>{fmt_pct(pick['price'])}</b> · {pick['strength']}\n"
             f"{spark_line}"
             f"{evidence_line(m)}\n{close}"
             f"{released}"
@@ -2621,14 +2666,14 @@ def watch_view(cid: str) -> Tuple[str, InlineKeyboardMarkup]:
         plan = pin_plan(udata, ticker)
         target = "no target"
         if plan:
-            stop = f" · stop {plan[1]:.0%}" if plan[1] is not None else ""
-            target = f"{'Your' if custom else 'Bot'} {plan[0]:.0%}{stop}"
+            stop = f" · stop {fmt_pct(plan[1])}" if plan[1] is not None else ""
+            target = f"{'Your' if custom else 'Bot'} {fmt_pct(plan[0])}{stop}"
         result = f"\nSettled <b>{market['result'].upper()}</b>" if market.get("result") else ""
         held = position(udata, ticker, market, price) if price is not None else None
         if held and not market.get("result"):
             result = f"\nNow <b>{held[2][1]}</b>"
         lines.append(f"{i}. {short_title(ticker_titles.get(ticker, ticker), 60)}{new_marker(ticker, market)}\n"
-                     f"<b>{'—' if price is None else f'{price:.0%}'}</b>{arrow} · ent {'—' if entry is None else f'{entry:.0%}'}\n"
+                     f"<b>{fmt_pct(price) if price is not None else '—'}</b>{arrow} · ent {fmt_pct(entry) if entry is not None else '—'}\n"
                      + (f"Closes {close_label} · {days_left}d\n" if close_label else "")
                      + f"→ {target}{result}\n")
         t = cb(ticker)
@@ -2654,6 +2699,28 @@ async def check_watchlist(context: ContextTypes.DEFAULT_TYPE = None):
         last = udata.setdefault("watch_last", {})
         done = udata.setdefault("watch_done", [])
         notes, rows, updates, finished, levels = [], [], {}, [], {}
+        # Auto-clean: settled markets older than 3d drop from watchlist
+        cleaned = []
+        for ticker in list(udata["watchlist"]):
+            m = market_pool.get(ticker) or (await asyncio.to_thread(refresh_market, ticker) if ticker not in cache else cache.get(ticker))
+            if m:
+                cache[ticker] = m
+                if m.get("result") in ("yes", "no"):
+                    done_at = udata.get("settled_at", {}).get(ticker)
+                    if done_at is None:
+                        udata.setdefault("settled_at", {})[ticker] = datetime.now(timezone.utc).isoformat()
+                    else:
+                        try:
+                            age_days = (datetime.now(timezone.utc) - datetime.fromisoformat(done_at)).days
+                            if age_days >= SETTLED_WATCHLIST_KEEP_DAYS:
+                                entry = udata.get("pin_entries", {}).get(ticker)
+                                if entry is not None:
+                                    record_closed_pin(udata, ticker, m["result"], entry)
+                                udata["watchlist"].discard(ticker)
+                                cleaned.append(ticker)
+                                continue
+                        except (TypeError, ValueError):
+                            pass
         for ticker in sorted(udata["watchlist"]):
             if ticker in done: continue
             if ticker not in cache:
@@ -2693,8 +2760,8 @@ async def check_watchlist(context: ContextTypes.DEFAULT_TYPE = None):
                 total = round((price - entry) * 100)
                 status = "✅" if total > 0 else "⚠️" if total < 0 else "➖"
                 bid = quote(m, "bid")
-                text += (f"\n{status} <b>{entry:.0%} → {price:.0%}</b> ({total:+d} pts)"
-                         f"\nNow: <b>{f'{bid:.0%}' if bid else 'no buyers'}</b>")
+                text += (f"\n{status} <b>{fmt_pct(entry)} → {fmt_pct(price)}</b> ({total:+d} pts)"
+                         f"\nNow: <b>{fmt_pct(bid) if bid else 'no buyers'}</b>")
             if escalated:
                 icon = "💰" if level > 0 else "🛑" if level == -3 else "🔻"
                 text += f"\n{icon} <b>Tier {abs(level)}/3: {action.upper()}</b>\n<i>{why}</i>"
@@ -2855,13 +2922,13 @@ def help_text(admin: bool) -> str:
             "<i>Never alerted · never counted in stats</i>\n\n"
             "<b>Labels</b>\n🔐 Hold · 🔪 Big scalp · 🥄 Small scalp · 🆕 <i>Newly listed (24h)</i>\n\n"
             "<b>🩺 Diagnosis vs 📋 Kalshi rules</b>\n"
-            "• <b>Diagnosis</b> = why the bot recommends this (score, reasons, signals)\n"
+            "• <b>Diagnosis</b> = why the bot recommends this (reasons, signals)\n"
             "• <b>Kalshi rules</b> = the settlement wording from the market itself\n\n"
             "<b>Settings</b>\nBusy = all · Calm = Strong only · <b>All alerts</b> resets filters to permissive\n\n"
             "<b>Tips</b>\n"
             f"• Tap + on any pick for chart, rules, Kalshi link\n"
             f"• Tap {ICON_CLOSE} Close all to collapse Fresh Picks\n\n"
-            "<i>Credits not verified. Check 🩺 before buying.</i>")
+            "<i>Credits may not be final — check 📋 before buying</i>")
     if admin:
         text += "\n\n<b>Admin</b>\n/test — debugger + self-heal\n/refresh &lt;ticker&gt; — reload one market"
     return text
@@ -2888,7 +2955,7 @@ def day_digest() -> Optional[str]:
     lines = ["📊 <b>Last 6h Movers</b>\n"]
     for _, title, price, move in movers[:3]:
         arrow = "📈" if move > 0 else "📉"
-        lines.append(f"• {title}\n  <b>{price:.0%}</b> · {arrow} <b>{move:+.0f} pts</b>")
+        lines.append(f"• {title}\n  <b>{fmt_pct(price)}</b> · {arrow} <b>{move:+.0f} pts</b>")
     return "\n".join(lines)
 
 
@@ -2902,7 +2969,7 @@ def week_digest() -> Optional[str]:
         return (points[-1] - points[0]) * 100 if len(points) > 1 else 0
     best = max(fresh, key=lambda p: p["score"] + abs(week_move(p)))
     return (f"🏆 <b>Weekly Best</b>\n\n{short_title(best['title'], 70)}{new_marker(best['ticker'], best.get('market'))}\n\n"
-            f"<b>{best['price']:.0%}</b>\n"
+            f"<b>{fmt_pct(best['price'])}</b>\n"
             f"Week <b>{week_move(best):+.0f} pts</b>\n"
             f"→ {best['action']}\n"
             f"<i>{' · '.join(best['reasons'])}</i>")
@@ -3025,18 +3092,15 @@ def run_self_check(job_names: List[str]) -> List[Tuple[bool, str]]:
             add(bool(diagnosis_text(pick_obj)), "Diagnosis available")
             add(bool(kalshi_rules_text(sample, get_series_info(market_series(sample)))),
                 "Kalshi rules available")
-    # Stale accessible check
     if stale:
         add(True, f"Stale accessible ({len(stale)} candidates)")
     else:
         add(True, "Stale: no candidates (pool only)")
-    # Cooldown math
     test_pool = [{"ticker": "TEST", "price": 0.5}]
     cd_out = apply_cooldown(test_pool, ["TEST"] * 3, limit=1)
     add(len(cd_out) == 0, "Cooldown blocks after 3 repeats")
     cd_out2 = apply_cooldown(test_pool, ["OTHER"], limit=1)
     add(len(cd_out2) == 1, "Cooldown allows unseen ticker")
-    # Back button handlers
     add(all(d.startswith(CALLBACK_PREFIXES) for d in ["back:picks", "back:menu", "chart_close:",
                                                        "show_latest:"]),
         "Back / chart_close / show_latest handlers wired")
@@ -3104,7 +3168,7 @@ def main():
     jq.run_repeating(picks_of_day, interval=6 * 3600, first=6 * 3600, name="day")
     for hour in (9, 18):
         jq.run_daily(weekly_best, time=clock(hour, 0, tzinfo=eastern), name="week")
-    logger.info("Culture Bot v5.10.9 started")
+    logger.info("Culture Bot v5.10.10 started")
     asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling(drop_pending_updates=True)
 
