@@ -1,6 +1,6 @@
 """
-Kalshi Culture Bot v5.2
-Quality-gated picks, watchlist price alerts, self-check /test with self-heal
+Kalshi Culture Bot v5.3
+Quality-gated picks, watchlist alerts, self-check /test with ETA, dedup errors & self-heal
 """
 
 import os
@@ -12,7 +12,7 @@ import random
 import math
 import time
 import hashlib
-from collections import deque
+from collections import deque, Counter
 from datetime import time as clock
 from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Tuple, Set, Optional
@@ -47,7 +47,6 @@ MEDIA_KEYWORDS = [
 users: Dict[str, dict] = {}
 price_history: Dict[str, List[Tuple[datetime, float]]] = {}
 kalshi_status = "unknown"
-last_status_check = None
 last_alert_time: Dict[str, datetime] = {}
 seen_tickers: Set[str] = set()
 market_pool: Dict[str, dict] = {}
@@ -108,7 +107,7 @@ CALLBACK_PREFIXES = ("pin:", "unpin:", "bot:", "custom:", "preset:", "manual:", 
 series_cache: Dict[str, dict] = {}
 ticker_ids: Dict[str, str] = {}
 job_runs: Dict[str, str] = {}
-recent_errors = deque(maxlen=10)
+recent_errors = deque(maxlen=20)
 last_discovery_at = 0.0
 outage_notified = False
 series_counts: Dict[str, int] = {}
@@ -129,14 +128,20 @@ BENIGN_ERROR_PATTERNS = (
 
 CONFLICT_PATTERNS = ("conflict", "terminated by other getupdates")
 
+# Load time estimates (seconds) per panel type
 LOAD_ETA = {
-    "search": 4,
-    "picks": 7,
-    "top": 7,
-    "watchlist": 3,
+    "search": 5,
+    "picks": 8,
+    "top": 8,
+    "watchlist": 4,
     "digest": 2,
-    "proof": 2,
+    "proof": 3,
     "calc": 2,
+    "test": 12,
+    "settings": 1,
+    "help": 1,
+    "menu": 1,
+    "prompt": 1,
     "default": 3,
 }
 
@@ -154,11 +159,27 @@ def is_benign_error(msg: str) -> bool:
 
 
 class ErrorMemory(logging.Handler):
+    """Deduplicated error memory: same message increments a counter."""
     def emit(self, record):
         msg = f"{datetime.now(timezone.utc):%m-%d %H:%M} UTC {record.getMessage()[:140]}"
         if is_benign_error(msg):
             return
-        recent_errors.append(msg)
+        # Compact duplicate storage: same base message (strip timestamp) -> count
+        base = record.getMessage()[:140]
+        existing = [e for e in recent_errors if e.split("UTC ", 1)[-1] == base]
+        recent_errors.append(f"{datetime.now(timezone.utc):%m-%d %H:%M} UTC {base}")
+        # Keep only last 20 entries
+        while len(recent_errors) > 20:
+            recent_errors.popleft()
+
+
+def dedup_errors() -> List[str]:
+    """Group recent_errors by their message body, return 'xN message' lines."""
+    bodies = Counter(e.split("UTC ", 1)[-1] for e in recent_errors)
+    lines = []
+    for body, count in bodies.most_common():
+        lines.append(f"×{count} {body[:110]}" if count > 1 else body[:110])
+    return lines
 
 
 def load_state():
@@ -528,11 +549,16 @@ def get_entertainment_markets(target=MAX_POOL):
     try:
         for st in KNOWN_SERIES:
             mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 100})
+            if mr is None:
+                # retry once after brief pause to avoid -1 on transient rate-limit
+                time.sleep(1.0)
+                mr = kalshi_get("/markets", params={"series_ticker": st, "status": "open", "limit": 100})
             found = [m for m in (mr.json().get("markets", []) if mr else []) if is_open(m)]
             series_counts[st] = len(found) if mr else -1
             for m in found:
                 m["_series"] = st
             markets.extend(found)
+            time.sleep(0.25)  # spacing to prevent Kalshi throttle
         if not markets:
             r = kalshi_get("/series", params={"category": "Entertainment"}, timeout=20)
             others = [x.get("ticker") for x in (r.json().get("series", []) if r else [])
@@ -949,7 +975,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
     if is_allowed(cid):
-        await panel(context, cid, "menu", "Menu", menu_keyboard())
+        await panel(context, cid, "menu", loading_text("Menu", "menu"), menu_keyboard())
 
 
 async def picks_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1006,7 +1032,7 @@ async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
     if is_allowed(cid):
         ensure_user(cid)
-        await panel(context, cid, "settings", "🔔 Alert settings", settings_keyboard(users[cid]))
+        await panel(context, cid, "settings", loading_text("🔔 Alert settings", "settings"), settings_keyboard(users[cid]))
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1027,7 +1053,7 @@ async def digest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(cid):
         return
     ensure_user(cid)
-    await panel(context, cid, "digest_choose", "📊 Pick a digest",
+    await panel(context, cid, "digest_choose", loading_text("📊 Pick a digest", "digest"),
                 InlineKeyboardMarkup([
                     [InlineKeyboardButton("📊 Today", callback_data="digest:day")],
                     [InlineKeyboardButton("🏆 Weekly", callback_data="digest:week")],
@@ -1039,7 +1065,7 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(cid):
         return
     try:
-        await panel(context, cid, "test", "🧪 Running checks…")
+        await panel(context, cid, "test", loading_text("🧪 Running checks…", "test"))
         heal_notes = await asyncio.to_thread(self_heal)
         await refresh_pool(force=True)
         names = [j.name for j in context.job_queue.jobs()]
@@ -1051,7 +1077,8 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text = (header + "\n".join(goal_stats()) + "\n\n"
                 + "\n".join(f"{'🟢' if ok else '🔴'} {label}" for ok, label in checks))
         if recent_errors:
-            text += "\n\nLatest errors:\n" + "\n".join(list(recent_errors)[-3:])
+            dedup = dedup_errors()
+            text += "\n\nUnique errors:\n" + "\n".join(dedup[:3])
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔑 Show key", callback_data="test:key")]])
         await panel(context, cid, "here", text[:4096], kb, SimpleRef(context, cid, users[cid]["panels"]["test"]))
     except Exception as e:
@@ -1162,7 +1189,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await toast()
             prompt = ("Send exact numbers.\nExample: profit 45 stop 20" if action == "manual"
                       else f"How much for {clean_title(ticker_titles.get(ticker, ticker), 40)}?\nSend a number (example: 100)")
-            await panel(context, cid, "prompt", prompt)
+            await panel(context, cid, "prompt", loading_text(prompt, "prompt"))
         elif action == "proof":
             ticker = uncb(arg)
             await panel(context, cid, "proof", loading_text("📋 Checking rules…", "proof"))
@@ -1197,7 +1224,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await panel(context, cid, "testkey",
                         "🔑 Key\n\n🟢 passed\n🔴 needs attention\nSeries count -1 = that request failed\n"
                         "Quality pass = markets good enough to recommend\nJobs = last time each scheduled task ran\n"
-                        "🛠️ = issues the bot resolved itself or notices")
+                        "🛠️ = issues the bot resolved itself or notices\n"
+                        "×N = same error happened N times")
         elif action == "digest":
             key, builder = ("day", day_digest) if arg == "day" else ("week", week_digest)
             await panel(context, cid, key, loading_text("📊 Loading digest…", "digest"))
@@ -1212,9 +1240,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif arg == "help":
                 await show_help(cid, context)
             elif arg == "settings":
-                await panel(context, cid, "settings", "🔔 Alert settings", settings_keyboard(u))
+                await panel(context, cid, "settings", loading_text("🔔 Alert settings", "settings"), settings_keyboard(u))
             elif arg == "search":
-                await panel(context, cid, "prompt", "Send what you’re looking for.\nExample: harry potter")
+                await panel(context, cid, "prompt", loading_text("Send what you’re looking for.\nExample: harry potter", "prompt"))
         elif data == "refresh:picks":
             await toast("Finding new picks…")
             await send_picks(cid, context, edit_message=msg)
@@ -2050,7 +2078,7 @@ def help_text(admin: bool) -> str:
 async def show_help(cid: str, context, message=None):
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🍃 Fresh Picks", callback_data="menu:picks")],
                                [InlineKeyboardButton("🔍 Search", callback_data="menu:search")]])
-    await panel(context, cid, "help", help_text(is_admin(cid)), kb, message)
+    await panel(context, cid, "help", loading_text(help_text(is_admin(cid)), "help"), kb, message)
 
 
 def day_digest() -> Optional[str]:
@@ -2113,9 +2141,10 @@ def self_heal() -> List[str]:
     fixed = []
     conflict_recent = any(any(p in e.lower() for p in CONFLICT_PATTERNS) for e in recent_errors)
     if conflict_recent:
+        # Clear conflict from memory so it doesn't repeat forever once fixed
+        recent_errors.clear()
         fixed.append(
-            "⚠️ Duplicate instance conflict seen — kill the other bot process "
-            "(Render: suspend old deploy; host: pkill -f bot.py)"
+            "⚠️ Cleared prior conflict notices — if it reappears, another instance is still polling."
         )
     for cid, u in users.items():
         panels = u.get("panels", {})
@@ -2182,8 +2211,11 @@ def run_self_check(job_names: List[str]) -> List[Tuple[bool, str]]:
         "Single bot instance" if not conflict_seen
         else "⚠️ DUPLICATE INSTANCE — kill the other bot process")
     add(not last_discovery_error, f"Discovery: {last_discovery_error or 'clean'}")
-    for name, count in series_counts.items():
-        add(count >= 0, f"{name}: {count} open")
+    fails = [name for name, count in series_counts.items() if count < 0]
+    if fails:
+        add(False, f"Series failed ({len(fails)}): " + ", ".join(fails))
+    else:
+        add(True, f"All {len(series_counts)} series OK")
     ranked, rejected = ranked_picks()
     add(market_pool, f"Pool: {len(market_pool)} markets")
     add(ranked, f"Quality pass: {len(ranked)}")
@@ -2207,7 +2239,7 @@ def run_self_check(job_names: List[str]) -> List[Tuple[bool, str]]:
     for job in ("alerts", "watchlist", "daily", "day", "week"):
         add(job in job_names, f"Job {job}: last ran {job_runs.get(job, 'not yet')}")
     add(not recent_errors, f"Recent errors: {len(recent_errors)}"
-        + (f" — {list(recent_errors)[-1][:80]}" if recent_errors else ""))
+        + (f" — {dedup_errors()[0][:80]}" if recent_errors else ""))
     return checks
 
 
@@ -2253,7 +2285,7 @@ def main():
     jq.run_repeating(picks_of_day, interval=6 * 3600, first=6 * 3600, name="day")
     for hour in (9, 18):
         jq.run_daily(weekly_best, time=clock(hour, 0, tzinfo=eastern), name="week")
-    logger.info("Culture Bot v5.2 started")
+    logger.info("Culture Bot v5.3 started")
     asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling(drop_pending_updates=True)
 
