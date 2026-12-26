@@ -58,8 +58,8 @@ learning_state: dict = {
     "upgrade_notified": False,
 }
 ticker_titles: Dict[str, str] = {}
-ticker_first_seen: Dict[str, float] = {}  # 🆕 timestamp per ticker
-NEW_MARKET_WINDOW = 24 * 3600             # 24h badge window
+ticker_first_seen: Dict[str, float] = {}
+NEW_MARKET_WINDOW = 24 * 3600
 discovery_offset = 0
 alerts_today = 0
 last_alert_day = None
@@ -120,26 +120,40 @@ REPICK_DAYS = 7
 recommended: Dict[str, dict] = {}
 STOP_RULES = {"scalp": (0.10, 0.08, 0.25), "short_hold": (0.20, 0.12, 0.35), "long_hold": (0.30, 0.15, 0.50)}
 
-# Errors that are benign (Telegram noise, transient network) — don't count toward /test
 BENIGN_ERROR_PATTERNS = (
     "query is too old",
     "query id is invalid",
     "message is not modified",
     "message to edit not found",
-    "bad gateway",
-    "timed out",
-    "connection reset",
-    "read timeout",
 )
+
+CONFLICT_PATTERNS = ("conflict", "terminated by other getupdates")
+
+LOAD_ETA = {
+    "search": 4,
+    "picks": 7,
+    "top": 7,
+    "watchlist": 3,
+    "digest": 2,
+    "proof": 2,
+    "calc": 2,
+    "default": 3,
+}
+
+
+def loading_text(label: str, kind: str = "default") -> str:
+    eta = LOAD_ETA.get(kind, LOAD_ETA["default"])
+    return f"{label} (~{eta}s)"
 
 
 def is_benign_error(msg: str) -> bool:
     low = (msg or "").lower()
+    if any(p in low for p in CONFLICT_PATTERNS):
+        return False
     return any(p in low for p in BENIGN_ERROR_PATTERNS)
 
 
 class ErrorMemory(logging.Handler):
-    """Keeps the latest meaningful errors so /test can show them."""
     def emit(self, record):
         msg = f"{datetime.now(timezone.utc):%m-%d %H:%M} UTC {record.getMessage()[:140]}"
         if is_benign_error(msg):
@@ -347,7 +361,6 @@ def refresh_market(ticker: str) -> Optional[dict]:
             merged["_series"] = m.get("series_ticker") or existing.get("_series") or ""
         market_pool[ticker] = merged
         ticker_titles[ticker] = get_display_title(merged)
-        # first-seen tracking for 🆕
         if ticker not in ticker_first_seen:
             ticker_first_seen[ticker] = time.time()
         return merged
@@ -356,7 +369,6 @@ def refresh_market(ticker: str) -> Optional[dict]:
 
 
 def is_new_market(ticker: str) -> bool:
-    """True if the ticker was first seen within NEW_MARKET_WINDOW."""
     ts = ticker_first_seen.get(ticker)
     return bool(ts) and (time.time() - ts) < NEW_MARKET_WINDOW
 
@@ -810,8 +822,7 @@ def settings_keyboard(udata: dict) -> InlineKeyboardMarkup:
     ):
         rows += [row(current, value, label, f"set:{kind}:{value}") for value, label in options]
     rows += [[InlineKeyboardButton(snooze, callback_data="set:snooze")]]
-    rows += [
-             [InlineKeyboardButton("❓ Help", callback_data="menu:help")]]
+    rows += [[InlineKeyboardButton("❓ Help", callback_data="menu:help")]]
     return InlineKeyboardMarkup(rows)
 
 
@@ -951,9 +962,10 @@ async def picks_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def send_picks(chat_id, context, edit_message=None):
     cid = str(chat_id)
     ensure_user(cid)
-    # Loading placeholder for all panels (item #2)
     if edit_message is None:
-        await panel(context, cid, "picks", "🍃 Loading picks…")
+        await panel(context, cid, "picks", loading_text("🍃 Loading picks…", "picks"))
+    else:
+        await panel(context, cid, "picks", loading_text("🔄 Finding new picks…", "picks"), message=edit_message)
     await refresh_pool(force=True)
     ranked, rejected = await asyncio.to_thread(ranked_picks)
     chosen = [p for p in ranked if passes_filters(p, users[cid])][:3]
@@ -980,6 +992,10 @@ async def watchlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def send_watchlist(chat_id: str, context, message=None):
     ensure_user(chat_id)
+    if message is None:
+        await panel(context, chat_id, "watch", loading_text("🍿 Loading watchlist…", "watchlist"))
+    else:
+        await panel(context, chat_id, "watch", loading_text("🔁 Refreshing watchlist…", "watchlist"), message=message)
     for ticker in list(users[chat_id].get("watchlist", set())):
         await asyncio.to_thread(refresh_market, ticker)
     text, kb = watch_view(chat_id)
@@ -1007,7 +1023,6 @@ async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def digest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Public digest command for any subscriber (item #4)."""
     cid = str(update.effective_chat.id)
     if not is_allowed(cid):
         return
@@ -1025,7 +1040,6 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         await panel(context, cid, "test", "🧪 Running checks…")
-        # Self-heal before running checks (item #8)
         heal_notes = await asyncio.to_thread(self_heal)
         await refresh_pool(force=True)
         names = [j.name for j in context.job_queue.jobs()]
@@ -1033,7 +1047,7 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         failed = sum(1 for ok, _ in checks if not ok)
         header = f"🧪 TEST · {eastern_now():%I:%M %p} ET\n{failed} issue(s)\n\n"
         if heal_notes:
-            header += "🛠️ Auto-fixed:\n" + "\n".join(f"• {n}" for n in heal_notes) + "\n\n"
+            header += "🛠️ Auto-fixed / notices:\n" + "\n".join(f"• {n}" for n in heal_notes) + "\n\n"
         text = (header + "\n".join(goal_stats()) + "\n\n"
                 + "\n".join(f"{'🟢' if ok else '🔴'} {label}" for ok, label in checks))
         if recent_errors:
@@ -1050,7 +1064,7 @@ async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_allowed(cid):
         return
     ensure_user(cid)
-    await panel(context, cid, "top", "⭐ Loading top pick…")
+    await panel(context, cid, "top", loading_text("⭐ Loading top pick…", "top"))
     await refresh_pool()
     ranked, _ = await asyncio.to_thread(ranked_picks)
     ranked = [p for p in ranked if passes_filters(p, users[cid])]
@@ -1077,7 +1091,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
                 await query.answer(text, show_alert=alert)
             except Exception as e:
-                # query too old — benign, just log
                 if not is_benign_error(str(e)):
                     logger.warning(f"toast failed: {e}")
 
@@ -1152,7 +1165,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await panel(context, cid, "prompt", prompt)
         elif action == "proof":
             ticker = uncb(arg)
-            await toast("Checking rules…")
+            await panel(context, cid, "proof", loading_text("📋 Checking rules…", "proof"))
             m = await asyncio.to_thread(refresh_market, ticker) or market_pool.get(ticker)
             if not m:
                 await panel(context, cid, "proof", "Couldn’t load that market. Try again.")
@@ -1184,9 +1197,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await panel(context, cid, "testkey",
                         "🔑 Key\n\n🟢 passed\n🔴 needs attention\nSeries count -1 = that request failed\n"
                         "Quality pass = markets good enough to recommend\nJobs = last time each scheduled task ran\n"
-                        "🛠️ Auto-fixed = issues the bot resolved on its own before running tests")
+                        "🛠️ = issues the bot resolved itself or notices")
         elif action == "digest":
             key, builder = ("day", day_digest) if arg == "day" else ("week", week_digest)
+            await panel(context, cid, key, loading_text("📊 Loading digest…", "digest"))
             sent = await send_digest(context, key, builder, chat_id=cid)
             await toast("Updated" if sent else "Nothing to report yet", not sent)
         elif action == "menu":
@@ -1205,8 +1219,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await toast("Finding new picks…")
             await send_picks(cid, context, edit_message=msg)
         elif data == "refresh:watch":
-            # Watchlist refresh: re-fetch prices in place (item #3)
-            await toast("Refreshing watchlist…")
+            await toast("Refreshing…")
+            await panel(context, cid, "watch", loading_text("🔁 Refreshing watchlist…", "watchlist"), message=msg)
             for ticker in list(u.get("watchlist", set())):
                 await asyncio.to_thread(refresh_market, ticker)
             text, kb = watch_view(cid)
@@ -1244,7 +1258,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if field:
                 changed = u.get(field) != val
                 u[field] = val
-                # Item #7: "All alerts" = truly all — reset other filters to permissive defaults
                 if kind == "alerts" and val == "all":
                     u["category_filter"] = "everything"
                     u["price_filter"] = "any"
@@ -1299,6 +1312,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             u["pending_calc"] = None
             save_state()
+            await panel(context, cid, "calc", loading_text("🧮 Calculating…", "calc"))
             m = await asyncio.to_thread(refresh_market, ticker) or market_pool.get(ticker, {})
             price = get_market_price(m)
             if price is None or not 0 < price < 1:
@@ -1322,7 +1336,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         u["pending_calc"] = None
 
-    await panel(context, cid, "search", f"🔍 Searching: {text}…")
+    await panel(context, cid, "search", loading_text(f"🔍 Searching: {text}…", "search"))
     results = await asyncio.to_thread(search_markets, text)
     if not results:
         await panel(context, cid, "here", "No markets found. Try a shorter word.",
@@ -1339,9 +1353,9 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reason = quality_check({**m, "status": m.get("status", "active")}) or (pick and learned_verdict(pick)[1])
         if pick:
             verdict = f"→ Not recommended: {reason}" if reason else f"→ {pick['action']}"
-            lines.append(f"{i}. {title}\nCurrent: {pick['price']:.0%}\n{verdict}\n")
+            lines.append(f"{i}. {title}{new_marker(t)}\nCurrent: {pick['price']:.0%}\n{verdict}\n")
         else:
-            lines.append(f"{i}. {title}\nNo price\n")
+            lines.append(f"{i}. {title}{new_marker(t)}\nNo price\n")
         buttons.append([InlineKeyboardButton(f"📌 {i}", callback_data=f"pin:{cb(t)}"),
                         InlineKeyboardButton("🧮", callback_data=f"calc:{cb(t)}"),
                         InlineKeyboardButton("📋", callback_data=f"proof:{cb(t)}"),
@@ -2070,7 +2084,6 @@ def week_digest() -> Optional[str]:
 
 
 async def send_digest(context, key: str, builder, chat_id=None) -> bool:
-    """chat_id set = someone tapped the button (any subscriber). None = scheduled, owner only."""
     cid = chat_id or OWNER_CHAT_ID
     ensure_user(cid)
     if chat_id is None:
@@ -2097,9 +2110,13 @@ class SimpleRef:
 
 
 def self_heal() -> List[str]:
-    """Best-effort fixes for common drift, run before /test checks. Returns what changed."""
     fixed = []
-    # 1. Users with stale/duplicate panel ids — clear them (panel() will resend)
+    conflict_recent = any(any(p in e.lower() for p in CONFLICT_PATTERNS) for e in recent_errors)
+    if conflict_recent:
+        fixed.append(
+            "⚠️ Duplicate instance conflict seen — kill the other bot process "
+            "(Render: suspend old deploy; host: pkill -f bot.py)"
+        )
     for cid, u in users.items():
         panels = u.get("panels", {})
         if panels:
@@ -2112,7 +2129,6 @@ def self_heal() -> List[str]:
             if dup:
                 u["panels"] = {}
                 fixed.append(f"Cleared duplicate panel ids for {cid}")
-    # 2. Orphan watchlist entries: pin without an entry price — drop (entry drives everything)
     for cid, u in users.items():
         wl = u.get("watchlist", set())
         entries = u.get("pin_entries", {})
@@ -2121,26 +2137,22 @@ def self_heal() -> List[str]:
             for t in orphans:
                 wl.discard(t)
             fixed.append(f"Dropped {len(orphans)} pin(s) with no entry price for {cid}")
-    # 3. Ticker titles missing for known tickers — backfill from market_pool
     missing = [t for t in market_pool if t not in ticker_titles]
     if missing:
         for t in missing:
             ticker_titles[t] = get_display_title(market_pool[t])
         fixed.append(f"Backfilled {len(missing)} titles")
-    # 4. Price history with no recent point — trim very old entries
     stale = [k for k, v in price_history.items() if v and (datetime.now(timezone.utc) - v[-1][0]).days > 14]
     if stale:
         for k in stale:
             price_history.pop(k, None)
         fixed.append(f"Trimmed {len(stale)} stale price histories")
-    # 5. State file exists but last save is corrupt — re-save
     try:
         if STATE_FILE.exists():
             json.loads(STATE_FILE.read_text())
     except Exception:
         save_state()
         fixed.append("Re-saved corrupt state file")
-    # 6. user_alert_counts older than an hour — trim so the cap is accurate
     now = datetime.now(timezone.utc)
     trimmed = 0
     for cid, times in list(user_alert_counts.items()):
@@ -2150,7 +2162,6 @@ def self_heal() -> List[str]:
             user_alert_counts[cid] = kept
     if trimmed:
         fixed.append(f"Trimmed {trimmed} stale alert-count entries")
-    # 7. ticker_first_seen exists for tickers no longer in pool — prune after 30d
     cutoff = time.time() - 30 * 86400
     pruned = 0
     for k, ts in list(ticker_first_seen.items()):
@@ -2166,6 +2177,10 @@ def run_self_check(job_names: List[str]) -> List[Tuple[bool, str]]:
     checks = []
     add = lambda ok, label: checks.append((bool(ok), label))
     add(check_kalshi_status() == "up", "Kalshi API reachable")
+    conflict_seen = any(any(p in e.lower() for p in CONFLICT_PATTERNS) for e in recent_errors)
+    add(not conflict_seen,
+        "Single bot instance" if not conflict_seen
+        else "⚠️ DUPLICATE INSTANCE — kill the other bot process")
     add(not last_discovery_error, f"Discovery: {last_discovery_error or 'clean'}")
     for name, count in series_counts.items():
         add(count >= 0, f"{name}: {count} open")
@@ -2197,7 +2212,17 @@ def run_self_check(job_names: List[str]) -> List[Tuple[bool, str]]:
 
 
 async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
-    logger.error(f"Unhandled: {context.error}")
+    msg = str(context.error)
+    if any(p in msg.lower() for p in CONFLICT_PATTERNS):
+        logger.error(
+            "🚨 CONFLICT: another bot instance is using the same TELEGRAM_BOT_TOKEN. "
+            "Only ONE instance can poll. Suspend the old deploy / kill the other process, then redeploy. "
+            f"({msg[:120]})"
+        )
+        return
+    if is_benign_error(msg):
+        return
+    logger.error(f"Unhandled: {msg}")
 
 
 def main():
