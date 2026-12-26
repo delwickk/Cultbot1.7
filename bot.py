@@ -1,7 +1,9 @@
 """
-Kalshi Culture Bot v5.10.2
-Full clean build: stats: prefix registered, conflict 2-min window,
-quiet-hours toggle, 🟩/⬜️/🟦 palette, ⏏️/⏺️ toggles, live loaders
+Kalshi Culture Bot v5.10.3
+- Hourly quota line in /stats + Settings (🟩/🟥 with countdown)
+- Persistent closed-pins log (survives unpin, powers /stats forever)
+- /refresh <ticker> admin command for instant single-market refresh
+- All v5.10.2 fixes intact
 """
 
 import os
@@ -134,6 +136,7 @@ ICON_CLOSE = "⏺️"
 ALWAYS_FIRE_MOVE = 5.0
 ALWAYS_FIRE_CLOSE_DAYS = 6
 CONFLICT_WINDOW_SECONDS = 120
+HOURLY_ALERT_CAP = 6
 
 
 def is_benign_error(msg: str) -> bool:
@@ -168,8 +171,7 @@ def _conflict_recent() -> bool:
             continue
         try:
             ts_str = e.split(" UTC ", 1)[0]
-            year = now.year
-            ts = datetime.strptime(f"{year}-{ts_str}", "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+            ts = datetime.strptime(f"{now.year}-{ts_str}", "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
             if (now - ts).total_seconds() < CONFLICT_WINDOW_SECONDS:
                 return True
         except Exception:
@@ -190,6 +192,7 @@ def load_state():
             users[cid].update(u)
             users[cid]["watchlist"] = set(u.get("watchlist", []))
             users[cid]["saved_searches"] = set(u.get("saved_searches", []))
+            users[cid]["closed_pins"] = list(u.get("closed_pins", []))
         learning_state.update(data.get("learning_state", {}))
         scored_alerts = data.get("scored_alerts", [])
         discovery_offset = int(data.get("discovery_offset", 0))
@@ -218,8 +221,11 @@ def trim_results(results: List[dict]) -> List[dict]:
 def save_state() -> bool:
     try:
         data = {
-            "users": {cid: {**u, "watchlist": list(u.get("watchlist", [])),
-                            "saved_searches": list(u.get("saved_searches", []))} for cid, u in users.items()},
+            "users": {cid: {**u,
+                            "watchlist": list(u.get("watchlist", [])),
+                            "saved_searches": list(u.get("saved_searches", [])),
+                            "closed_pins": list(u.get("closed_pins", []))
+                            } for cid, u in users.items()},
             "learning_state": {k: dict(v) if isinstance(v, dict) else v for k, v in list(learning_state.items())},
             "scored_alerts": trim_results(scored_alerts),
             "discovery_offset": discovery_offset,
@@ -264,7 +270,23 @@ def ensure_user(chat_id: str):
             "charts_open": {},
             "picks_collapsed": False,
             "rules_open": {},
+            "closed_pins": [],
+            "alerted": {},
         }
+
+
+def hourly_quota_line(cid: str) -> str:
+    """One-line quota status with countdown. Used in /stats and Settings."""
+    now = datetime.now(timezone.utc)
+    recent = [t for t in user_alert_counts.get(cid, []) if now - t < timedelta(hours=1)]
+    used = len(recent)
+    if used == 0:
+        return f"🟩 0 / {HOURLY_ALERT_CAP} this hour · ready"
+    oldest = min(recent)
+    mins = max(1, int((oldest + timedelta(hours=1) - now).total_seconds() / 60) + 1)
+    if used >= HOURLY_ALERT_CAP:
+        return f"🟥 {used} / {HOURLY_ALERT_CAP} this hour · resets in {mins}m"
+    return f"🟩 {used} / {HOURLY_ALERT_CAP} this hour · next slot in {mins}m"
 
 
 def is_allowed(chat_id: str) -> bool:
@@ -753,7 +775,6 @@ def menu_keyboard() -> InlineKeyboardMarkup:
 
 
 def settings_keyboard(udata: dict) -> InlineKeyboardMarkup:
-    """2-column grid: 🟩 = on, ⬜️ = off, 🟦 = snooze active. Mode row: 🟢 Busy / ⚪ Calm."""
     def pair(current, options, kind):
         rows = []
         for i in range(0, len(options), 2):
@@ -867,7 +888,7 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
                 continue
             quiet = in_quiet_hours(udata)
             recent = [t for t in user_alert_counts.get(cid, []) if now - t < timedelta(hours=1)]
-            if len(recent) >= 6:
+            if len(recent) >= HOURLY_ALERT_CAP:
                 continue
             sent = udata.setdefault("alerted", {})
             fresh = []
@@ -912,7 +933,6 @@ async def check_markets_and_alert(context: ContextTypes.DEFAULT_TYPE = None):
         logger.error(f"Check failed: {e}", exc_info=True)
 
 
-# ---------- LIVE LOADER ----------
 async def live_loader(context, cid: str, key: str, label: str, message=None, cap_seconds: int = 30):
     start = time.monotonic()
     try:
@@ -938,7 +958,6 @@ async def live_loader(context, cid: str, key: str, label: str, message=None, cap
         return
 
 
-# ---------- SPARKLINE ----------
 def sparkline_bars(ticker: str, hours: int = 24) -> Optional[str]:
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
     pts = [p for t, p in price_history.get(ticker, []) if t >= cutoff]
@@ -997,6 +1016,23 @@ def calc_moves_grid(amount: float, entry: float, contracts: float) -> str:
             arrow = "🔺" if change > 0 else "🔻" if change < 0 else "➖"
             row_list.append(f"{arrow} <b>{sign * d:+d}pt</b> ({p_new:.0%}): <b>{change:+.0f}$</b> ({pct:+.1f}%)")
     return "\n".join(up_rows + down_rows) or "No valid moves — price near ceiling/floor."
+
+
+def record_closed_pin(udata: dict, ticker: str, result: str, entry: float):
+    """Persistently record a closed pin so stats survive unpin/restart."""
+    closed = udata.setdefault("closed_pins", [])
+    # avoid double-record
+    for c in closed:
+        if c.get("ticker") == ticker and c.get("result") == result:
+            return
+    exit_p = 1.0 if result == "yes" else 0.0
+    closed.append({
+        "ticker": ticker,
+        "result": result,
+        "entry": entry,
+        "return_pts": round((exit_p - entry) * 100, 2),
+        "closed_at": datetime.now(timezone.utc).isoformat(),
+    })
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1144,7 +1180,8 @@ async def settings_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     cid = str(update.effective_chat.id)
     if is_allowed(cid):
         ensure_user(cid)
-        await panel(context, cid, "settings", "🔔 <b>Alert settings</b>", settings_keyboard(users[cid]),
+        text = "🔔 <b>Alert settings</b>\n" + hourly_quota_line(cid)
+        await panel(context, cid, "settings", text, settings_keyboard(users[cid]),
                     parse_mode=ParseMode.HTML)
 
 
@@ -1178,21 +1215,32 @@ def my_stats_text(cid: str) -> str:
     u = users[cid]
     wl = u.get("watchlist", set())
     entries = u.get("pin_entries", {})
-    closed_yes, closed_no = [], []
+    persistent_closed = u.get("closed_pins", [])
+    # Live lookups (still-open pins)
+    live_closed_yes, live_closed_no = [], []
+    seen_tickers = set()
     for ticker in list(wl) + list(entries):
         m = market_pool.get(ticker)
         if not m: continue
         result = m.get("result")
         entry = entries.get(ticker)
         if result in ("yes", "no") and entry is not None:
+            seen_tickers.add(ticker)
             ret = (1.0 if result == "yes" else 0.0) - entry
-            (closed_yes if ret > 0 else closed_no).append((ticker, ret * 100))
-    closed = closed_yes + closed_no
+            (live_closed_yes if ret > 0 else live_closed_no).append((ticker, ret * 100))
+    # Merge persistent closed (that may have been unpinned)
+    all_closed = [(t, r) for t, r in live_closed_yes + live_closed_no]
+    for c in persistent_closed:
+        if c["ticker"] not in seen_tickers:
+            all_closed.append((c["ticker"], c["return_pts"]))
+    closed = all_closed
     n_closed = len(closed)
-    wins = len(closed_yes)
+    wins = sum(1 for _, r in closed if r > 0)
     hit = wins / n_closed * 100 if n_closed else 0
+
     lines = ["📈 <b>My Stats</b>\n",
-             f"Pins <b>{len(wl)}</b> · Open <b>{len(wl) - n_closed}</b> · Closed <b>{n_closed}</b>"]
+             f"Pins <b>{len(wl)}</b> · Open <b>{len(wl) - n_closed}</b> · Closed <b>{n_closed}</b>",
+             hourly_quota_line(cid) + "\n"]
     if n_closed:
         lines.append(f"Hits <b>{wins}/{n_closed}</b> ({hit:.0f}%)")
         avg = sum(r for _, r in closed) / n_closed
@@ -1205,6 +1253,30 @@ def my_stats_text(cid: str) -> str:
         lines.append("<i>No closed pins yet — pin some markets first.</i>")
     lines.append(f"\n<i>Updated {eastern_now():%I:%M %p} ET</i>")
     return "\n".join(lines)
+
+
+async def refresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Admin: /refresh <ticker> — force refresh a single market."""
+    cid = str(update.effective_chat.id)
+    if not is_admin(cid):
+        return
+    parts = (update.message.text or "").split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        await update.message.reply_text("Usage: /refresh <ticker>\nExample: /refresh KXROLEINPRODUCTION-TEY")
+        return
+    ticker = parts[1].strip()
+    m = await asyncio.to_thread(refresh_market, ticker)
+    if not m:
+        await update.message.reply_text(f"❌ Couldn't load {ticker}. Check the ticker.")
+        return
+    price = get_market_price(m)
+    title = get_display_title(m)
+    await update.message.reply_text(
+        f"🔄 Refreshed\n\n<b>{short_title(title, 80)}</b>\n"
+        f"Price: <b>{price:.0%}</b>\n" if price is not None
+        else f"🔄 Refreshed {ticker} (no price)",
+        parse_mode=ParseMode.HTML)
+    save_state()
 
 
 async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1326,6 +1398,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ticker = uncb(arg)
             u["custom_targets"].pop(ticker, None)
             if action == "unpin":
+                # Preserve closed outcome before removing pin
+                m = market_pool.get(ticker, {})
+                if m.get("result") in ("yes", "no"):
+                    entry = u.get("pin_entries", {}).get(ticker)
+                    if entry is not None:
+                        record_closed_pin(u, ticker, m["result"], entry)
                 u["watchlist"].discard(ticker)
                 for key in ("pin_entries", "watch_last", "pin_targets", "theses", "sell_state"):
                     u.get(key, {}).pop(ticker, None)
@@ -1448,7 +1526,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             elif arg == "watch": await send_watchlist(cid, context)
             elif arg == "help": await show_help(cid, context)
             elif arg == "settings":
-                await panel(context, cid, "settings", "🔔 <b>Alert settings</b>", settings_keyboard(u),
+                text = "🔔 <b>Alert settings</b>\n" + hourly_quota_line(cid)
+                await panel(context, cid, "settings", text, settings_keyboard(u),
                             parse_mode=ParseMode.HTML)
             elif arg == "search":
                 await panel(context, cid, "prompt", "🔍 <b>What are you looking for?</b>\nExample: harry potter",
@@ -2207,6 +2286,10 @@ async def check_watchlist(context: ContextTypes.DEFAULT_TYPE = None):
             if m.get("result") or m.get("status") in ("closed", "determined", "finalized", "settled"):
                 if quiet:
                     continue
+                # Persist closed outcome before removing from watchlist
+                entry = udata.get("pin_entries", {}).get(ticker)
+                if m.get("result") in ("yes", "no") and entry is not None:
+                    record_closed_pin(udata, ticker, m["result"], entry)
                 result = f" — <b>{m['result'].upper()}</b>" if m.get("result") else ""
                 notes.append(f"🏁 {title}\nClosed{result}")
                 finished.append(ticker); continue
@@ -2398,7 +2481,7 @@ def help_text(admin: bool) -> str:
             "• Tap 📈 on any pick for a 24h chart\n\n"
             "<i>Credits not verified. Check 🩺 before buying.</i>")
     if admin:
-        text += "\n\n<b>Admin</b>\n/test — debugger + self-heal"
+        text += "\n\n<b>Admin</b>\n/test — debugger + self-heal\n/refresh &lt;ticker&gt; — reload one market"
     return text
 
 
@@ -2596,7 +2679,8 @@ def main():
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     for name, fn in (("start", start), ("menu", menu_cmd), ("picks", picks_cmd), ("watchlist", watchlist_cmd),
                      ("settings", settings_cmd), ("help", help_cmd),
-                     ("top", top_cmd), ("digest", digest_cmd), ("stats", stats_cmd), ("test", test_cmd)):
+                     ("top", top_cmd), ("digest", digest_cmd), ("stats", stats_cmd),
+                     ("refresh", refresh_cmd), ("test", test_cmd)):
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
@@ -2616,7 +2700,7 @@ def main():
     jq.run_repeating(picks_of_day, interval=6 * 3600, first=6 * 3600, name="day")
     for hour in (9, 18):
         jq.run_daily(weekly_best, time=clock(hour, 0, tzinfo=eastern), name="week")
-    logger.info("Culture Bot v5.10.2 started")
+    logger.info("Culture Bot v5.10.3 started")
     asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling(drop_pending_updates=True)
 
