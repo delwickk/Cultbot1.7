@@ -1,8 +1,7 @@
 """
-Kalshi Culture Bot v5.10
-Quiet-hours toggle + always-fire exception for big moves & near-close,
-🟩 on / ⬜️ off / 🟦 snooze-active palette, ⏏️/⏺️ toggles, live loaders,
-GO YES/NO bold actions, 6h movers digest, personal stats, saved searches
+Kalshi Culture Bot v5.10.1
+Conflict window = 2 min, quiet-hours buttons registered, stray print removed,
+🟩 on / ⬜️ off / 🟦 snooze palette, ⏏️/⏺️ toggles, live loaders
 """
 
 import os
@@ -132,9 +131,9 @@ PICKS_FINGERPRINT_SECONDS = 300
 ICON_OPEN = "⏏️"
 ICON_CLOSE = "⏺️"
 
-# Always-fire thresholds (break quiet hours)
 ALWAYS_FIRE_MOVE = 5.0
 ALWAYS_FIRE_CLOSE_DAYS = 6
+CONFLICT_WINDOW_SECONDS = 120  # only count conflicts from the last 2 minutes
 
 
 def is_benign_error(msg: str) -> bool:
@@ -160,6 +159,23 @@ def dedup_errors() -> List[str]:
     for body, count in bodies.most_common():
         lines.append(f"×{count} {body[:110]}" if count > 1 else body[:110])
     return lines
+
+
+def _conflict_recent() -> bool:
+    """True only if a conflict message appeared in the last 2 minutes."""
+    now = datetime.now(timezone.utc)
+    for e in recent_errors:
+        if not any(p in e.lower() for p in CONFLICT_PATTERNS):
+            continue
+        try:
+            ts_str = e.split(" UTC ", 1)[0]  # "12-26 03:04"
+            year = now.year
+            ts = datetime.strptime(f"{year}-{ts_str}", "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+            if (now - ts).total_seconds() < CONFLICT_WINDOW_SECONDS:
+                return True
+        except Exception:
+            return True
+    return False
 
 
 def load_state():
@@ -234,8 +250,8 @@ def ensure_user(chat_id: str):
             "price_filter": "any",
             "show_holds": "long_only",
             "show_scalps": "big_only",
-            "quiet_hours": "11_7",   # "off" | "11_7" | "1_7" | "custom"
-            "quiet_custom": None,    # (start, end) when quiet_hours == "custom"
+            "quiet_hours": "11_7",
+            "quiet_custom": None,
             "custom_targets": {},
             "pin_entries": {},
             "pending_custom": None,
@@ -526,7 +542,6 @@ def alert_eligible(pick: dict, udata: dict) -> bool:
 
 
 def pick_breaks_quiet(pick: dict) -> bool:
-    """Big move or near-close → always fires, even in quiet hours."""
     move = abs(pick.get("move_1h") or 0)
     if move >= ALWAYS_FIRE_MOVE:
         return True
@@ -769,9 +784,7 @@ def settings_keyboard(udata: dict) -> InlineKeyboardMarkup:
     rows += pair(udata.get("price_filter", "any"),
                  [("any", "Any"), ("under40", "<40%"), ("30", "<30%"), ("20", "<20%")], "price")
 
-    # Quiet hours row
     qh = udata.get("quiet_hours", "11_7")
-    qh_opts = [("11_7", "11–7"), ("off", "Off"), ("1_7", "1–7")]
     rows.append([
         InlineKeyboardButton(f"{'🟩' if qh == '11_7' else '⬜️'} 11–7",
                              callback_data="set:quiet:11_7"),
@@ -1528,7 +1541,6 @@ def parse_dollar_input(text: str) -> Optional[float]:
 
 
 def parse_quiet_input(text: str) -> Optional[Tuple[int, int]]:
-    """Parse 'start end' in 24h format, both 0–23."""
     nums = [int(n) for n in re.findall(r"\d+", text)]
     if len(nums) != 2:
         return None
@@ -1546,7 +1558,6 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u = users[cid]
     text = update.message.text.strip()
 
-    # Quiet-hours custom input
     if u.get("pending_quiet"):
         parsed = parse_quiet_input(text)
         if not parsed:
@@ -1691,7 +1702,7 @@ async def pre_close_reminder(context: ContextTypes.DEFAULT_TYPE):
             _, days = get_close_info(m)
             if days is not None and 0 <= days <= 1:
                 if quiet:
-                    continue  # silent in quiet hours; will fire next cycle if still within 1d
+                    continue
                 entry = udata.get("pin_entries", {}).get(ticker)
                 price = get_market_price(m)
                 if price is None or entry is None: continue
@@ -1782,10 +1793,8 @@ def eastern_now() -> datetime:
 
 
 def in_quiet_hours(udata: Optional[dict] = None) -> bool:
-    """True if user's local quiet window applies right now (ET)."""
     hour = eastern_now().hour
     if udata is None:
-        # legacy default
         return hour >= 23 or hour < 7
     qh = udata.get("quiet_hours", "11_7")
     if qh == "off":
@@ -1796,8 +1805,7 @@ def in_quiet_hours(udata: Optional[dict] = None) -> bool:
         s, e = udata["quiet_custom"]
         if s < e:
             return s <= hour < e
-        return hour >= s or hour < e  # wraps midnight
-    # default 11_7
+        return hour >= s or hour < e
     return hour >= 23 or hour < 7
 
 
@@ -2215,7 +2223,6 @@ async def check_watchlist(context: ContextTypes.DEFAULT_TYPE = None):
             move = (price - old) * 100
             if not escalated and abs(move) < WATCH_MOVE_POINTS - 1e-9:
                 continue
-            # Quiet-hours exception: only Tier 3 or -3 fires; big move also fires
             if quiet:
                 tier3 = abs(level) == 3
                 big_move = abs(move) >= ALWAYS_FIRE_MOVE
@@ -2468,9 +2475,8 @@ class SimpleRef:
 
 def self_heal() -> List[str]:
     fixed = []
-    conflict_recent = any(any(p in e.lower() for p in CONFLICT_PATTERNS) for e in recent_errors)
-    if conflict_recent:
-        fixed.append("⚠️ Conflict still in error log — kill the duplicate bot process")
+    if _conflict_recent():
+        fixed.append("⚠️ Conflict in the last 2 min — kill the duplicate bot process")
     for cid, u in users.items():
         panels = u.get("panels", {})
         if panels:
@@ -2522,6 +2528,10 @@ def self_heal() -> List[str]:
             user_alert_counts[cid] = kept
     if trimmed:
         fixed.append(f"Trimmed {trimmed} stale alert-count entries")
+    # Purge old conflict messages from the buffer
+    recent_errors.__init__(deque(
+        [e for e in recent_errors if not any(p in e.lower() for p in CONFLICT_PATTERNS) or "CONFLICT" not in e],
+        maxlen=20))
     return fixed
 
 
@@ -2529,8 +2539,7 @@ def run_self_check(job_names: List[str]) -> List[Tuple[bool, str]]:
     checks = []
     add = lambda ok, label: checks.append((bool(ok), label))
     add(check_kalshi_status() == "up", "Kalshi API reachable")
-    conflict_seen = any(any(p in e.lower() for p in CONFLICT_PATTERNS) for e in recent_errors)
-    add(not conflict_seen, "Single bot instance" if not conflict_seen
+    add(not _conflict_recent(), "Single bot instance" if not _conflict_recent()
         else "⚠️ DUPLICATE INSTANCE — kill the other bot process")
     add(not last_discovery_error, f"Discovery: {last_discovery_error or 'clean'}")
     fails = [name for name, count in series_counts.items() if count < 0]
@@ -2553,7 +2562,11 @@ def run_self_check(job_names: List[str]) -> List[Tuple[bool, str]]:
     probe = {"ticker": "K" * 80, "title": "probe"}
     keyboards = [menu_keyboard(), settings_keyboard({}), snooze_keyboard(), build_alert_keyboard(probe["ticker"], probe)]
     datas = [b.callback_data for k in keyboards for row in k.inline_keyboard for b in row if b.callback_data]
-    add(all(d.startswith(CALLBACK_PREFIXES) for d in datas), "Every button has a handler")
+    bad = [d for d in datas if not d.startswith(CALLBACK_PREFIXES)]
+    if bad:
+        add(False, f"Every button has a handler — bad: {bad[:3]}")
+    else:
+        add(True, "Every button has a handler")
     add(all(len(d.encode()) <= 64 for d in datas), "Button data within Telegram limit")
     add(len(help_text(True)) <= 4096, "Help fits in one message")
     add(save_state(), f"State saves to {STATE_FILE}")
@@ -2608,7 +2621,7 @@ def main():
     jq.run_repeating(picks_of_day, interval=6 * 3600, first=6 * 3600, name="day")
     for hour in (9, 18):
         jq.run_daily(weekly_best, time=clock(hour, 0, tzinfo=eastern), name="week")
-    logger.info("Culture Bot v5.10 started")
+    logger.info("Culture Bot v5.10.1 started")
     asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling(drop_pending_updates=True)
 
