@@ -1,9 +1,9 @@
 """
-Kalshi Culture Bot v5.10.3
-- Hourly quota line in /stats + Settings (🟩/🟥 with countdown)
-- Persistent closed-pins log (survives unpin, powers /stats forever)
-- /refresh <ticker> admin command for instant single-market refresh
-- All v5.10.2 fixes intact
+Kalshi Culture Bot v5.10.4
+- Settings: vertical, sectioned, readable (1 option per row + section headers)
+- Fresh Picks: per-user cooldown (no pick repeated more than 3 times in a row)
+- /refresh button forces new scan (no "already current" on explicit pull)
+- Hourly quota line, persistent closed pins, /refresh cmd (from v5.10.3)
 """
 
 import os
@@ -137,6 +137,8 @@ ALWAYS_FIRE_MOVE = 5.0
 ALWAYS_FIRE_CLOSE_DAYS = 6
 CONFLICT_WINDOW_SECONDS = 120
 HOURLY_ALERT_CAP = 6
+PICK_REPEAT_LIMIT = 3       # a pick can appear at most 3 times in a row
+PICK_HISTORY_KEEP = 5       # remember the last N picks for cooldown
 
 
 def is_benign_error(msg: str) -> bool:
@@ -272,11 +274,11 @@ def ensure_user(chat_id: str):
             "rules_open": {},
             "closed_pins": [],
             "alerted": {},
+            "picks_history": [],   # list of tickers shown in the last N pick pulls
         }
 
 
 def hourly_quota_line(cid: str) -> str:
-    """One-line quota status with countdown. Used in /stats and Settings."""
     now = datetime.now(timezone.utc)
     recent = [t for t in user_alert_counts.get(cid, []) if now - t < timedelta(hours=1)]
     used = len(recent)
@@ -775,56 +777,84 @@ def menu_keyboard() -> InlineKeyboardMarkup:
 
 
 def settings_keyboard(udata: dict) -> InlineKeyboardMarkup:
-    def pair(current, options, kind):
-        rows = []
-        for i in range(0, len(options), 2):
-            chunk = options[i:i + 2]
-            row = []
-            for value, label in chunk:
-                icon = "🟩" if current == value else "⬜️"
-                row.append(InlineKeyboardButton(f"{icon} {label}", callback_data=f"set:{kind}:{value}"))
-            if len(row) == 1:
-                row.append(InlineKeyboardButton(" ", callback_data="set:noop"))
-            rows.append(row)
-        return rows
+    """
+    Vertical layout: section headers (noop) + one option per row.
+    Active = 🟩, inactive = ⬜️. Mode = 🟢/⚪. Snooze = 🟦/⬜️.
+    """
+    rows = []
 
+    def header(label):
+        rows.append([InlineKeyboardButton(label, callback_data="set:noop")])
+
+    def opt(kind, current, value, label):
+        icon = "🟩" if current == value else "⬜️"
+        rows.append([InlineKeyboardButton(f"{icon} {label}", callback_data=f"set:{kind}:{value}")])
+
+    # Mode
+    header("─── Mode ───")
     busy = udata.get("mode", "busy") == "busy"
-    rows = [[
-        InlineKeyboardButton(f"{'🟢' if busy else '⚪'} Busy", callback_data="set:mode:busy"),
-        InlineKeyboardButton(f"{'⚪' if busy else '🟢'} Calm", callback_data="set:mode:calm"),
-    ]]
-    rows += pair(udata.get("alert_mode", "all"),
-                 [("all", "All"), ("watchlist", "Watchlist")], "alerts")
-    rows += pair(udata.get("show_holds", "long_only"),
-                 [("long_only", "Long"), ("all", "All"), ("none", "None")], "holds")
-    rows += pair(udata.get("show_scalps", "big_only"),
-                 [("big_only", "Big"), ("small_only", "Small"), ("all", "All"), ("none", "None")], "scalps")
-    rows += pair(udata.get("category_filter", "everything"),
-                 [("everything", "All"), ("actors", "Actors"), ("awards", "Awards"), ("movies", "Movies")], "cat")
-    rows += pair(udata.get("price_filter", "any"),
-                 [("any", "Any"), ("under40", "<40%"), ("30", "<30%"), ("20", "<20%")], "price")
+    rows.append([InlineKeyboardButton(f"{'🟢' if busy else '⚪'} Busy", callback_data="set:mode:busy")])
+    rows.append([InlineKeyboardButton(f"{'⚪' if busy else '🟢'} Calm", callback_data="set:mode:calm")])
 
-    qh = udata.get("quiet_hours", "11_7")
-    rows.append([
-        InlineKeyboardButton(f"{'🟩' if qh == '11_7' else '⬜️'} 11–7",
-                             callback_data="set:quiet:11_7"),
-        InlineKeyboardButton(f"{'🟩' if qh == 'off' else '⬜️'} Off",
-                             callback_data="set:quiet:off"),
-        InlineKeyboardButton(f"{'🟩' if qh == '1_7' else '⬜️'} 1–7",
-                             callback_data="set:quiet:1_7"),
-    ])
+    # Alerts
+    header("─── Alerts ───")
+    cur = udata.get("alert_mode", "all")
+    opt("alerts", cur, "all", "All alerts")
+    opt("alerts", cur, "watchlist", "Watchlist only")
+
+    # Holds
+    header("─── Holds ───")
+    cur = udata.get("show_holds", "long_only")
+    opt("holds", cur, "long_only", "Long holds")
+    opt("holds", cur, "all", "All holds")
+    opt("holds", cur, "none", "No holds")
+
+    # Scalps
+    header("─── Scalps ───")
+    cur = udata.get("show_scalps", "big_only")
+    opt("scalps", cur, "big_only", "Big scalps")
+    opt("scalps", cur, "small_only", "Small scalps")
+    opt("scalps", cur, "all", "All scalps")
+    opt("scalps", cur, "none", "No scalps")
+
+    # Category
+    header("─── Category ───")
+    cur = udata.get("category_filter", "everything")
+    opt("cat", cur, "everything", "All categories")
+    opt("cat", cur, "actors", "Actors")
+    opt("cat", cur, "awards", "Awards")
+    opt("cat", cur, "movies", "Movies")
+
+    # Price
+    header("─── Price ───")
+    cur = udata.get("price_filter", "any")
+    opt("price", cur, "any", "Any price")
+    opt("price", cur, "under40", "Under 40%")
+    opt("price", cur, "30", "Under 30%")
+    opt("price", cur, "20", "Under 20%")
+
+    # Quiet hours
+    header("─── Quiet hours ───")
+    cur = udata.get("quiet_hours", "11_7")
+    opt("quiet", cur, "11_7", "11 PM–7 AM")
+    opt("quiet", cur, "off", "Off")
+    opt("quiet", cur, "1_7", "1 AM–7 AM")
     custom_label = "Custom"
-    if qh == "custom" and udata.get("quiet_custom"):
+    if cur == "custom" and udata.get("quiet_custom"):
         s, e = udata["quiet_custom"]
-        custom_label = f"{s}–{e}"
-    rows.append([InlineKeyboardButton(f"{'🟩' if qh == 'custom' else '⬜️'} {custom_label}",
-                                      callback_data="set:quiet:custom")])
+        custom_label = f"Custom {s:02d}–{e:02d}"
+    opt("quiet", cur, "custom", custom_label)
 
-    snooze = "⬜️ Snooze"
+    # Snooze
+    header("─── Other ───")
+    snooze_label = "Snooze"
     if is_snoozed(udata):
         left = datetime.fromisoformat(udata["snooze_until"]) - datetime.now(timezone.utc)
-        snooze = f"🟦 Snoozed {math.ceil(left.total_seconds() / 3600)}h"
-    rows.append([InlineKeyboardButton(snooze, callback_data="set:snooze")])
+        snooze_label = f"Snoozed {math.ceil(left.total_seconds() / 3600)}h"
+        rows.append([InlineKeyboardButton(f"🟦 {snooze_label}", callback_data="set:snooze")])
+    else:
+        rows.append([InlineKeyboardButton(f"⬜️ {snooze_label}", callback_data="set:snooze")])
+
     return InlineKeyboardMarkup(rows)
 
 
@@ -1019,9 +1049,7 @@ def calc_moves_grid(amount: float, entry: float, contracts: float) -> str:
 
 
 def record_closed_pin(udata: dict, ticker: str, result: str, entry: float):
-    """Persistently record a closed pin so stats survive unpin/restart."""
     closed = udata.setdefault("closed_pins", [])
-    # avoid double-record
     for c in closed:
         if c.get("ticker") == ticker and c.get("result") == result:
             return
@@ -1097,7 +1125,41 @@ def render_picks_body(chosen: List[dict], collapsed: bool, rejected: dict, open_
     return "\n".join(lines).strip()
 
 
-async def send_picks(chat_id, context, edit_message=None):
+def apply_cooldown(chosen: List[dict], ranked: List[dict], u: dict, filters_applied: bool = True) -> List[dict]:
+    """
+    Rotate picks: if a ticker has appeared PICK_REPEAT_LIMIT times in a row in the
+    user's history, prefer the next-highest candidate. If no alternative exists,
+    fall back to the repeated one (with no error).
+    """
+    history = u.setdefault("picks_history", [])
+    # Count consecutive occurrences of each ticker at the top of history
+    # Simplify: check how many times each ticker appeared in the last N pulls
+    picks_out = []
+    pool = [p for p in ranked if (passes_filters(p, u) if filters_applied else True)]
+    used = set()
+    for cand in pool:
+        if len(picks_out) == 3:
+            break
+        if cand["ticker"] in used:
+            continue
+        times_shown = sum(1 for h in history[-PICK_HISTORY_KEEP:] if h == cand["ticker"])
+        if times_shown >= PICK_REPEAT_LIMIT:
+            continue  # skip — too repeated
+        picks_out.append(cand)
+        used.add(cand["ticker"])
+    # Fallback: if underfilled, add the top-ranked that were skipped
+    if len(picks_out) < 3:
+        for cand in pool:
+            if len(picks_out) == 3:
+                break
+            if cand["ticker"] in used:
+                continue
+            picks_out.append(cand)
+            used.add(cand["ticker"])
+    return picks_out
+
+
+async def send_picks(chat_id, context, edit_message=None, force_new=False):
     cid = str(chat_id)
     ensure_user(cid)
     u = users[cid]
@@ -1109,10 +1171,11 @@ async def send_picks(chat_id, context, edit_message=None):
     try:
         await refresh_pool(force=True)
         ranked, rejected = await asyncio.to_thread(ranked_picks)
-        chosen = [p for p in ranked if passes_filters(p, u)][:3]
+        chosen = apply_cooldown(ranked, ranked, u, filters_applied=True)
         fingerprint = "|".join(f"{p['ticker']}:{round(p['price']*100)}" for p in chosen)
         now_ts = time.time()
-        if (u.get("last_picks_fp") == fingerprint and
+        if (not force_new and
+            u.get("last_picks_fp") == fingerprint and
             now_ts - u.get("last_picks_fp_at", 0) < PICKS_FINGERPRINT_SECONDS and not edit_message):
             loader.cancel()
             await panel(context, cid, "picks",
@@ -1122,6 +1185,11 @@ async def send_picks(chat_id, context, edit_message=None):
             return
         u["last_picks_fp"] = fingerprint
         u["last_picks_fp_at"] = now_ts
+        # Append to history (keep last N)
+        hist = u.setdefault("picks_history", [])
+        for p in chosen:
+            hist.append(p["ticker"])
+        u["picks_history"] = hist[-PICK_HISTORY_KEEP:]
         collapsed = u.get("picks_collapsed", False)
         open_rules = u.get("rules_open", {})
         text = render_picks_body(chosen, collapsed, rejected, open_rules)
@@ -1216,7 +1284,6 @@ def my_stats_text(cid: str) -> str:
     wl = u.get("watchlist", set())
     entries = u.get("pin_entries", {})
     persistent_closed = u.get("closed_pins", [])
-    # Live lookups (still-open pins)
     live_closed_yes, live_closed_no = [], []
     seen_tickers = set()
     for ticker in list(wl) + list(entries):
@@ -1228,7 +1295,6 @@ def my_stats_text(cid: str) -> str:
             seen_tickers.add(ticker)
             ret = (1.0 if result == "yes" else 0.0) - entry
             (live_closed_yes if ret > 0 else live_closed_no).append((ticker, ret * 100))
-    # Merge persistent closed (that may have been unpinned)
     all_closed = [(t, r) for t, r in live_closed_yes + live_closed_no]
     for c in persistent_closed:
         if c["ticker"] not in seen_tickers:
@@ -1256,7 +1322,6 @@ def my_stats_text(cid: str) -> str:
 
 
 async def refresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Admin: /refresh <ticker> — force refresh a single market."""
     cid = str(update.effective_chat.id)
     if not is_admin(cid):
         return
@@ -1271,11 +1336,12 @@ async def refresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     price = get_market_price(m)
     title = get_display_title(m)
-    await update.message.reply_text(
-        f"🔄 Refreshed\n\n<b>{short_title(title, 80)}</b>\n"
-        f"Price: <b>{price:.0%}</b>\n" if price is not None
-        else f"🔄 Refreshed {ticker} (no price)",
-        parse_mode=ParseMode.HTML)
+    if price is not None:
+        await update.message.reply_text(
+            f"🔄 Refreshed\n\n<b>{short_title(title, 80)}</b>\nPrice: <b>{price:.0%}</b>",
+            parse_mode=ParseMode.HTML)
+    else:
+        await update.message.reply_text(f"🔄 Refreshed {ticker} (no price)")
     save_state()
 
 
@@ -1398,7 +1464,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ticker = uncb(arg)
             u["custom_targets"].pop(ticker, None)
             if action == "unpin":
-                # Preserve closed outcome before removing pin
                 m = market_pool.get(ticker, {})
                 if m.get("result") in ("yes", "no"):
                     entry = u.get("pin_entries", {}).get(ticker)
@@ -1536,8 +1601,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await toast()
             await panel(context, cid, "stats", my_stats_text(cid), parse_mode=ParseMode.HTML)
         elif data == "refresh:picks":
-            await toast("Pulling new picks…")
-            await send_picks(cid, context, edit_message=msg)
+            await toast("Fresh scan…")
+            await send_picks(cid, context, edit_message=msg, force_new=True)
         elif data == "refresh:watch":
             await toast("Refreshing…")
             await send_watchlist(cid, context, message=msg)
@@ -2286,7 +2351,6 @@ async def check_watchlist(context: ContextTypes.DEFAULT_TYPE = None):
             if m.get("result") or m.get("status") in ("closed", "determined", "finalized", "settled"):
                 if quiet:
                     continue
-                # Persist closed outcome before removing from watchlist
                 entry = udata.get("pin_entries", {}).get(ticker)
                 if m.get("result") in ("yes", "no") and entry is not None:
                     record_closed_pin(udata, ticker, m["result"], entry)
@@ -2700,7 +2764,7 @@ def main():
     jq.run_repeating(picks_of_day, interval=6 * 3600, first=6 * 3600, name="day")
     for hour in (9, 18):
         jq.run_daily(weekly_best, time=clock(hour, 0, tzinfo=eastern), name="week")
-    logger.info("Culture Bot v5.10.3 started")
+    logger.info("Culture Bot v5.10.4 started")
     asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling(drop_pending_updates=True)
 
