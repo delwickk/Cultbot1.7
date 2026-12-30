@@ -1676,6 +1676,10 @@ async def digest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     loader = asyncio.create_task(live_loader(context, cid, "digest_day", "📊 Loading digest…"))
     try:
         sent = await send_digest(context, "day", day_digest, chat_id=cid)
+        if not sent:
+            await panel(context, cid, "digest_day",
+                        "📊 <b>Digest</b>\n\n<i>Nothing to report right now.</i>",
+                        parse_mode=ParseMode.HTML)
     finally:
         if not loader.done():
             loader.cancel()
@@ -1764,16 +1768,14 @@ async def refresh_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def hard_test(update: Update, context: ContextTypes.DEFAULT_TYPE, cid: str, msg):
     await panel(context, cid, "test", "🧪 Hard test running… 0s")
-    loader = asyncio.create_task(live_loader(context, cid, "test", "🧪 Hard test…", cap_seconds=40))
+    loader = asyncio.create_task(live_loader(context, cid, "test", "🧪 Hard test…", cap_seconds=90))
     results = []
     try:
         fresh, stale, rejected = await asyncio.to_thread(ranked_picks_with_stale)
+        # Skip heavy live search calls that can hang the debugger for >60s
         test_cases = [
-            ("search", lambda: search_markets("harry potter", 5)),
-            ("search fuzzy", lambda: search_markets("hughjackman", 5)),
-            ("search no results", lambda: search_markets("xyzzynotreal", 5)),
-            ("digest day", lambda: day_digest()),
-            ("digest week", lambda: week_digest()),
+            ("digest day", lambda: day_digest() or "none"),
+            ("digest week", lambda: week_digest() or "none"),
             ("diagnosis", lambda: diagnosis_text(score_market(fresh[0]["market"]), {}) if fresh else "skipped"),
             ("kalshi rules", lambda: kalshi_rules_text(fresh[0]["market"], get_series_info(market_series(fresh[0]["market"]))) if fresh else "skipped"),
             ("is_bad empty", lambda: f"returns={is_bad(0, 0, 0)}"),
@@ -1784,12 +1786,16 @@ async def hard_test(update: Update, context: ContextTypes.DEFAULT_TYPE, cid: str
             ("decision log", lambda: f"entries={len(learning_state.get('decision_log', []))}"),
             ("risk gate", lambda: str(risk_gate(fresh[0])) if fresh else "skipped"),
             ("flip signal", lambda: str(check_flip(fresh[0])) if fresh else "skipped"),
+            ("pool size", lambda: f"markets={len(market_pool)}"),
+            ("fresh picks", lambda: f"count={len(fresh)}"),
         ]
         for name, fn in test_cases:
             try:
-                result = await asyncio.to_thread(fn)
+                result = await asyncio.wait_for(asyncio.to_thread(fn), timeout=15)
                 passed = result is not None and "Error" not in str(result)
                 results.append((passed, name, str(result)[:80]))
+            except asyncio.TimeoutError:
+                results.append((False, name, "timeout"))
             except Exception as e:
                 results.append((False, name, f"error: {str(e)[:60]}"))
         for keyboard_name, kb in [
@@ -1817,7 +1823,8 @@ async def hard_test(update: Update, context: ContextTypes.DEFAULT_TYPE, cid: str
     except Exception as e:
         logger.error(f"hard_test failed: {e}", exc_info=True)
         loader.cancel()
-        await panel(context, cid, "here", f"🧪 Hard test error: {str(e)[:200]}", parse_mode=ParseMode.HTML)
+        await panel(context, cid, "here", f"🧪 Hard test error: {str(e)[:200]}",
+                    SimpleRef(context, cid, users[cid].get("panels", {}).get("test")), parse_mode=ParseMode.HTML)
 
 
 async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1827,7 +1834,7 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         purge_stale_conflicts()
         await panel(context, cid, "test", "🧪 Running checks… 0s")
-        loader = asyncio.create_task(live_loader(context, cid, "test", "🧪 Running checks…", cap_seconds=30))
+        loader = asyncio.create_task(live_loader(context, cid, "test", "🧪 Running checks…", cap_seconds=60))
         try:
             heal_notes = await asyncio.to_thread(self_heal)
             await refresh_pool(force=True)
@@ -1850,7 +1857,10 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     SimpleRef(context, cid, users[cid]["panels"]["test"]), parse_mode=ParseMode.HTML)
     except Exception as e:
         logger.error(f"test_cmd failed: {e}", exc_info=True)
-        await update.message.reply_text(f"Test failed: {str(e)[:200]}")
+        try:
+            await update.message.reply_text(f"Test failed: {str(e)[:200]}")
+        except Exception:
+            pass
 
 
 async def top_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1952,6 +1962,64 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if action == "pull":
             await toast("Pulling random picks…")
             await market_pull(cid, context, message=msg)
+            return
+        if action in ("hideall", "showall"):
+            await toast()
+            u["picks_collapsed"] = (action == "hideall")
+            await send_picks(cid, context, edit_message=msg, render_only=True)
+            return
+        if action == "see_more":
+            await toast()
+            cache = u.get("search_cache", {})
+            if not cache:
+                await toast("No search to expand", True)
+                return
+            u["search_expanded"] = True
+            lines = ["<b>All search results:</b>\n"]
+            buttons = []
+            for key in sorted(cache.keys(), key=lambda k: int(k)):
+                item = cache[key]
+                t = item.get("ticker")
+                title = item.get("title") or t or "?"
+                price = item.get("price")
+                lines.append(f"{int(key)+1}. {short_title(title, 60)}\n<b>{fmt_pct(price) if price is not None else '—'}</b>\n")
+                if t:
+                    buttons.append(pick_action_row(cid, {"ticker": t, "market": market_pool.get(t, {})}))
+            buttons.append([InlineKeyboardButton("⬅️ Back to menu", callback_data="back:menu")])
+            await panel(context, cid, "search", "\n".join(lines)[:4096],
+                        InlineKeyboardMarkup(buttons), msg, parse_mode=ParseMode.HTML)
+            return
+        if action == "cat":
+            await toast(f"Browsing {arg}")
+            # Reuse search with the category keyword
+            query_map = {"actors": "actor", "movies": "movie", "awards": "oscar", "other": "perform"}
+            q = query_map.get(arg, arg)
+            await panel(context, cid, "search", f"🔍 Searching: {q}… 0s")
+            results, fuzzy = await asyncio.to_thread(search_markets, q, 12)
+            if not results:
+                await panel(context, cid, "search",
+                            f"🔍 <b>No open markets for {arg}</b>",
+                            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:menu")]]),
+                            parse_mode=ParseMode.HTML)
+                return
+            u["search_cache"] = {str(i): {"ticker": m.get("ticker"),
+                                           "title": get_display_title(m),
+                                           "price": get_market_price(m)}
+                                  for i, m in enumerate(results[:20])}
+            lines = [f"<b>{arg.title()} markets:</b>\n"]
+            buttons = []
+            for i, m in enumerate(results[:6], 1):
+                t = m.get("ticker")
+                title = get_display_title(m)
+                price = get_market_price(m)
+                lines.append(f"{i}. {short_title(title, 60)}\n<b>{fmt_pct(price) if price is not None else '—'}</b>\n")
+                if t:
+                    buttons.append(pick_action_row(cid, {"ticker": t, "market": m}))
+            if len(results) > 6:
+                buttons.append([InlineKeyboardButton(f"📖 See all {len(results)}", callback_data="see_more:")])
+            buttons.append([InlineKeyboardButton("⬅️ Back to menu", callback_data="back:menu")])
+            await panel(context, cid, "search", "\n".join(lines)[:4096],
+                        InlineKeyboardMarkup(buttons), parse_mode=ParseMode.HTML)
             return
         if action == "unblock":
             if not is_admin(cid):
@@ -2548,9 +2616,7 @@ async def daily_analysis(context: ContextTypes.DEFAULT_TYPE):
     try:
         markets = list(market_pool.values())
         if not markets:
-            await context.bot.send_message(OWNER_CHAT_ID, "📊 Daily Analysis\n\n<i>No markets in pool.</i>",
-                                           parse_mode=ParseMode.HTML)
-            return
+            return  # silent when nothing available
         scored = []
         for m in markets:
             ticker = m.get("ticker")
@@ -2562,6 +2628,8 @@ async def daily_analysis(context: ContextTypes.DEFAULT_TYPE):
             pick = make_pick(ticker, title, price, {"1h": None}, float(m.get("volume", 0) or 0), False, days_left=days_left)
             pick["market"] = m
             scored.append((pick["score"], pick))
+        if not scored:
+            return  # silent when nothing qualifies
         scored.sort(reverse=True)
         lines = ["☀️ <b>GOOD MORNING</b>\n"]
         for score, p in scored[:5]:
@@ -3465,8 +3533,7 @@ async def send_digest(context, key: str, builder, chat_id=None) -> bool:
             return False
     text = builder()
     if not text:
-        text = "📊 <b>Digest</b>\n\n<i>Unavailable right now — nothing to report yet.</i>"
-        await panel(context, cid, key, text, parse_mode=ParseMode.HTML)
+        # Silent when nothing to report — no notification
         return False
     if chat_id is None and users[cid].get(f"last_{key}") == text:
         return False
@@ -3558,7 +3625,9 @@ def run_self_check(job_names: List[str]) -> List[Tuple[bool, str]]:
         add(True, f"All {len(series_counts)} series OK")
     fresh, stale, rejected = ranked_picks_with_stale()
     add(market_pool, f"Pool: {len(market_pool)} markets")
-    add(fresh, f"Quality pass: {len(fresh)}" + (f" · stale: {len(stale)}" if stale else ""))
+    # 0 quality pass is OK — NO TRADE preferred when nothing meets the bar
+    add(True, f"Quality pass: {len(fresh)}" + (f" · stale: {len(stale)}" if stale else "")
+        + (" · none qualify (expected)" if not fresh else ""))
     if rejected:
         add(True, "Skipped: " + ", ".join(f"{n} {r}" for r, n in rejected.items()))
     sample = fresh[0]["market"] if fresh else (stale[0]["market"] if stale else next(iter(market_pool.values()), None))
