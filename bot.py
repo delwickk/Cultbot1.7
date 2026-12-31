@@ -1089,7 +1089,7 @@ def settings_view(cid: str) -> Tuple[str, InlineKeyboardMarkup]:
     u = users[cid]
     text = "🔔 <b>Alert settings</b>\n" + hourly_quota_line(cid)
     if u.get("settings_open"):
-        text += "\n\n<i>Tap {ICON_CLOSE} Close to collapse</i>"
+        text += f"\n\n<i>Tap {ICON_CLOSE} Close to collapse</i>"
         kb = settings_keyboard(u, cid)
         kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"{ICON_CLOSE} Close settings",
                                                          callback_data="set:close")]] + list(kb.inline_keyboard))
@@ -1975,6 +1975,33 @@ def check_flip(pick: dict) -> dict:
     return {"flip": False}
 
 
+def set_pending(u: dict, key: str = None, value=None):
+    """Only one typed reply can be awaited at a time."""
+    u["pending_custom"] = None
+    u["pending_calc"] = None
+    u["pending_quiet"] = False
+    if key:
+        u[key] = value
+        u[f"{key}_at"] = datetime.now(timezone.utc).isoformat()
+
+
+async def swap_pin(msg, ticker: str, pinned: bool):
+    """Flip the pin circle on the message that was tapped, leaving everything else as is."""
+    if not msg.reply_markup:
+        return
+    t = cb(ticker)
+    ours = (f"pin:{t}", f"unpin:{t}")
+    button = InlineKeyboardButton(ICON_PIN_ON if pinned else ICON_PIN_OFF,
+                                  callback_data=ours[1] if pinned else ours[0])
+    rows = [[button if b.callback_data in ours else b for b in row]
+            for row in msg.reply_markup.inline_keyboard]
+    try:
+        await msg.edit_reply_markup(reply_markup=InlineKeyboardMarkup(rows))
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data or ""
@@ -2079,6 +2106,21 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if action == "back":
             await toast()
+            if arg == "close":
+                set_pending(u)
+                panels = u.get("panels", {})
+                for key, mid in list(panels.items()):
+                    if mid == msg.message_id:
+                        panels.pop(key)
+                await msg.delete()
+                return
+            if arg == "kb":
+                saved = u.get("more_back", {}).pop(str(msg.message_id), None)
+                if saved:
+                    await msg.edit_reply_markup(reply_markup=InlineKeyboardMarkup.de_json(saved, context.bot))
+                else:
+                    await send_picks(cid, context, edit_message=msg, render_only=True)
+                return
             if arg == "picks" or arg == "":
                 if u.get("last_picks_rendered"):
                     await send_picks(cid, context, edit_message=msg, render_only=True)
@@ -2100,20 +2142,23 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if action == "chart_close":
             await toast()
-            if u.get("last_picks_rendered"):
-                await send_picks(cid, context, edit_message=msg, render_only=True)
-            else:
-                await send_picks(cid, context, edit_message=msg)
+            await msg.delete()
+            u.get("panels", {}).pop("chart", None)
             return
         if action == "more":
             ticker = uncb(arg)
             t = cb(ticker)
             rows = []
+            saved = u.setdefault("more_back", {})
+            if msg.reply_markup:
+                saved[str(msg.message_id)] = msg.reply_markup.to_dict()
+                for old_key in list(saved)[:-10]:
+                    saved.pop(old_key)
             if has_chart_data(ticker):
                 rows.append([InlineKeyboardButton("📈 Chart", callback_data=f"chart:{t}")])
             rows.append([
                 InlineKeyboardButton("🔗 Open on Kalshi", url=build_kalshi_url(market_pool.get(ticker, {}))),
-                InlineKeyboardButton("⬅️ Back", callback_data="back:picks"),
+                InlineKeyboardButton("⬅️ Back", callback_data="back:kb"),
             ])
             await toast()
             await msg.edit_reply_markup(reply_markup=InlineKeyboardMarkup(rows))
@@ -2123,6 +2168,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if ticker not in u["watchlist"]:
                 m = await asyncio.to_thread(refresh_market, ticker) or market_pool.get(ticker, {})
                 price = get_market_price(m)
+                if price is None:
+                    await toast("No price right now, so it can't be pinned", True)
+                    return
                 u["watchlist"].add(ticker)
                 if price is not None:
                     u["pin_entries"][ticker] = price
@@ -2139,8 +2187,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await toast(f"🟢 Pinned {short_title(ticker_titles.get(ticker, ticker), 30)}")
             else:
                 await toast("Already pinned")
-            # Re-render so pin button turns green
-            await send_picks(cid, context, edit_message=msg, render_only=True)
+            await swap_pin(msg, ticker, True)
             return
         if action in ("unpin", "bot"):
             ticker = uncb(arg)
@@ -2157,6 +2204,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if ticker in u.get("watch_done", []):
                     u["watch_done"].remove(ticker)
             await toast("Removed" if action == "unpin" else "Back to bot targets")
+            if action == "unpin" and u.get("panels", {}).get("watch") != msg.message_id:
+                await swap_pin(msg, ticker, False)
+                return
             text, kb = watch_view(cid)
             await panel(context, cid, "watch", text, kb, msg, parse_mode=ParseMode.HTML)
             return
@@ -2184,12 +2234,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if action in ("manual", "calc"):
             ticker = uncb(arg)
             if action == "manual":
-                u["pending_custom"] = ticker
+                set_pending(u, "pending_custom", ticker)
                 await toast()
                 await panel(context, cid, "prompt", "Send numbers.\nExample: profit 45 stop 20", parse_mode=ParseMode.HTML)
                 return
             # Calc: first ask which outcome
-            u["pending_calc"] = ticker
+            set_pending(u, "pending_calc", ticker)
             u["pending_side"] = None
             await toast()
             m = market_pool.get(ticker) or await asyncio.to_thread(refresh_market, ticker) or {}
@@ -2198,7 +2248,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton(f"✅ {yes_lbl}", callback_data=f"side:yes:{cb(ticker)}"),
                  InlineKeyboardButton(f"❌ {no_lbl}", callback_data=f"side:no:{cb(ticker)}")],
-                [InlineKeyboardButton("⬅️ Back", callback_data="back:picks")],
+                [InlineKeyboardButton("⬅️ Back", callback_data="back:close")],
             ])
             await panel(context, cid, "prompt",
                         f"🏧 <b>{title}</b>\n\nPick an outcome:",
@@ -2211,14 +2261,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not m:
                 await panel(context, cid, "force",
                             "⚡ <b>If I had to</b>\n\n<i>Couldn't load that market.</i>",
-                            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:picks")]]),
+                            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:close")]]),
                             parse_mode=ParseMode.HTML)
                 return
             pick = score_market(m)
             if not pick:
                 await panel(context, cid, "force",
                             f"⚡ <b>If I had to</b>\n{short_title(get_display_title(m), 60)}\n\n<i>No price data — stay out.</i>",
-                            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:picks")]]),
+                            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:close")]]),
                             parse_mode=ParseMode.HTML)
                 return
             # Force a directional call even if quality is low
@@ -2234,14 +2284,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"<i>This ignores the quality bar. Not financial advice.</i>"
             )
             await panel(context, cid, "force", text,
-                        InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:picks")]]),
+                        InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:close")]]),
                         parse_mode=ParseMode.HTML)
             return
         if action == "side":
             side, _, tkey = arg.partition(":")
             ticker = uncb(tkey)
+            set_pending(u, "pending_calc", ticker)
             u["pending_side"] = side
-            u["pending_calc"] = ticker
             m = market_pool.get(ticker) or {}
             yes_lbl, no_lbl = outcome_labels(m)
             label = yes_lbl if side == "yes" else no_lbl
@@ -2249,29 +2299,30 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             title = short_title(ticker_titles.get(ticker, ticker), 40)
             await panel(context, cid, "prompt",
                         f"🏧 <b>{title}</b> · {label}\n\nHow much? Send a number (e.g. 100, 1.75, .10)",
-                        parse_mode=ParseMode.HTML)
+                        InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:close")]]), parse_mode=ParseMode.HTML)
             return
         if action == "proof":
             ticker = uncb(arg)
             await panel(context, cid, "proof", "🛰️ Analyzing recommendation… 0s")
             loader = asyncio.create_task(live_loader(context, cid, "proof",
-                                                     "🛰️ Analyzing recommendation…", message=msg))
+                                                     "🛰️ Analyzing recommendation…"))
             try:
                 m = await asyncio.to_thread(refresh_market, ticker) or market_pool.get(ticker)
                 if not m:
                     loader.cancel()
                     await panel(context, cid, "proof",
                                 "🛰️ <b>Diagnosis unavailable</b>\n\n<i>Couldn’t load that market.</i>",
-                                parse_mode=ParseMode.HTML)
+                                InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:close")]]), parse_mode=ParseMode.HTML)
                     return
                 pick = score_market(m)
                 loader.cancel()
                 if not pick:
                     await panel(context, cid, "proof",
                                 "🛰️ <b>Diagnosis</b>\n\n<i>No price — can't score this market.</i>",
-                                parse_mode=ParseMode.HTML)
+                                InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:close")]]), parse_mode=ParseMode.HTML)
                     return
-                await panel(context, cid, "proof", diagnosis_text(pick, u), parse_mode=ParseMode.HTML)
+                await panel(context, cid, "proof", diagnosis_text(pick, u),
+                            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:close")]]), parse_mode=ParseMode.HTML)
             finally:
                 if not loader.done():
                     loader.cancel()
@@ -2279,19 +2330,18 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if action == "rules":
             ticker = uncb(arg)
             await panel(context, cid, "rules", "📋 Loading Kalshi rules… 0s")
-            loader = asyncio.create_task(live_loader(context, cid, "rules", "📋 Loading Kalshi rules…",
-                                                     message=msg))
+            loader = asyncio.create_task(live_loader(context, cid, "rules", "📋 Loading Kalshi rules…"))
             try:
                 m = await asyncio.to_thread(refresh_market, ticker) or market_pool.get(ticker)
                 loader.cancel()
                 if not m:
                     await panel(context, cid, "rules",
                                 "📋 <b>Rules unavailable</b>\n\n<i>Couldn’t load that market.</i>",
-                                parse_mode=ParseMode.HTML)
+                                InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:close")]]), parse_mode=ParseMode.HTML)
                     return
                 series = await asyncio.to_thread(get_series_info, market_series(m))
                 await panel(context, cid, "rules", kalshi_rules_text(m, series),
-                            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:picks")]]),
+                            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:close")]]),
                             parse_mode=ParseMode.HTML)
             finally:
                 if not loader.done():
@@ -2311,14 +2361,15 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         parse_mode=ParseMode.HTML)
             return
         if action == "moves":
-            key, amount_str = arg.split(":", 1)
+            key, amount_str, *rest = arg.split(":")
+            side = rest[0] if rest else "yes"
             ticker = uncb(key)
             amount = float(amount_str)
             m = market_pool.get(ticker) or await asyncio.to_thread(refresh_market, ticker)
             price = get_market_price(m) if m else None
             if price is None or not (0.10 <= price <= 0.99):
                 await toast("Price out of range", True); return
-            entry = quote(m, "ask") or price
+            entry = side_entry(m, side, price)
             n = contracts_for_total(amount, entry)
             grid = calc_moves_grid(amount, entry, n)
             await toast()
@@ -2362,6 +2413,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text, kb = settings_view(cid)
                 await panel(context, cid, "settings", text, kb, parse_mode=ParseMode.HTML)
             elif arg == "search":
+                set_pending(u)
                 examples = ["Hugh Jackman", "Oscar best picture", "Marvel", "Taylor Swift", "Barbie", "Dune"]
                 ex = random.choice(examples)
                 await panel(context, cid, "prompt",
@@ -2374,7 +2426,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if action == "stats":
             await toast()
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back to menu", callback_data="back:menu")]])
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="back:close")]])
             await panel(context, cid, "stats", my_stats_text(cid), kb, parse_mode=ParseMode.HTML)
             return
         if data == "refresh:picks":
@@ -2416,6 +2468,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if action == "set":
             kind, _, val = arg.partition(":")
             if kind == "noop":
+                await toast()
                 return
             if kind == "open":
                 u["settings_open"] = True
@@ -2431,7 +2484,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             if kind == "quiet":
                 if val == "custom":
-                    u["pending_quiet"] = True
+                    set_pending(u, "pending_quiet", True)
                     await toast()
                     await panel(context, cid, "prompt",
                                 "🕐 <b>Quiet hours — custom</b>\n\nSend two hours in 24h format (ET).\nExample: <code>2 8</code> for 2 AM–8 AM",
@@ -2470,7 +2523,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await panel(context, cid, "settings", text, kb, msg, parse_mode=ParseMode.HTML)
                 return
         if action == "help":
-            await show_help(cid, context)
+            await toast()
+            if arg in ("tp", "sl"):
+                await panel(context, cid, "help", help_tp_text() if arg == "tp" else help_sl_text(),
+                            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="help:main")]]),
+                            msg, parse_mode=ParseMode.HTML)
+            else:
+                await show_help(cid, context, message=msg)
             return
         await toast()
     except Exception as e:
@@ -2479,6 +2538,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await toast("That didn’t work. Try again.", True)
     finally:
         save_state()
+
+
+def side_entry(market: dict, side: str, yes_price: float) -> float:
+    """Cost of one contract on the chosen side."""
+    if side == "no":
+        bid = quote(market, "bid")
+        return round(1 - bid, 4) if bid > 0 else round(1 - yes_price, 4)
+    return quote(market, "ask") or yes_price
 
 
 def parse_dollar_input(text: str) -> Optional[float]:
@@ -2504,13 +2571,13 @@ def parse_quiet_input(text: str) -> Optional[Tuple[int, int]]:
     return s, e
 
 
-async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, override: str = None):
     cid = str(update.effective_chat.id)
     if not is_allowed(cid):
         return
     ensure_user(cid)
     u = users[cid]
-    text = update.message.text.strip()
+    text = (override or update.message.text).strip()
 
     if u.get("pending_quiet"):
         parsed = parse_quiet_input(text)
@@ -2562,24 +2629,36 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     loader.cancel()
                     await panel(context, cid, "reply", "No price data right now.")
                     return
-                entry = quote(m, "ask") or price
-                target, stop = get_target_and_stop(score_market(m), u.get("custom_targets", {}).get(ticker))
+                side = u.get("pending_side") or "yes"
+                yes_lbl, no_lbl = outcome_labels(m)
+                label, other = (yes_lbl, no_lbl) if side == "yes" else (no_lbl, yes_lbl)
+                entry = side_entry(m, side, price)
+                if not 0 < entry < 1:
+                    loader.cancel()
+                    await panel(context, cid, "reply", f"No one is selling {label} right now.")
+                    return
+                pick = score_market(m) or {"price": price}
+                if side == "yes":
+                    target, stop = get_target_and_stop(pick, u.get("custom_targets", {}).get(ticker))
+                else:  # saved custom targets are for the first outcome only
+                    target, stop = get_target_and_stop({**pick, "price": entry})
                 n = contracts_for_total(amount, entry)
                 sign = lambda x: f"+${x:.0f}" if x >= 0 else f"-${abs(x):.0f}"
                 risk = "Higher risk" if entry <= 0.25 else "Moderate risk" if entry <= 0.40 else "Lower upside"
                 loader.cancel()
                 moves_kb = InlineKeyboardMarkup([
-                    [InlineKeyboardButton(f"{ICON_OPEN} Moves", callback_data=f"moves:{cb(ticker)}:{amount:.2f}")],
+                    [InlineKeyboardButton(f"{ICON_OPEN} Moves", callback_data=f"moves:{cb(ticker)}:{amount:.2f}:{side}")],
                     [InlineKeyboardButton("🔁 Recalculate", callback_data=f"calc:{cb(ticker)}")],
+                    [InlineKeyboardButton("⬅️ Back", callback_data="back:close")],
                 ])
                 await panel(context, cid, "calc", (
                     f"🏧 <b>${amount:.2f}</b> · {short_title(ticker_titles.get(ticker, ticker), 40)}\n\n"
                     f"Entry <b>{fmt_pct(entry)}</b> · ~<b>{n:.0f}</b> contracts\n"
                     f"Fee <b>${kalshi_taker_fee(n, entry):.2f}</b>\n\n"
-                    f"<b>GO YES</b> or <b>GO NO</b>?\n"
+                    f"Side: <b>{label}</b>\n"
                     f"Target <b>{fmt_pct(target)}</b>: {sign(n * target - amount - kalshi_taker_fee(n, target))}\n"
                     f"Stop <b>{fmt_pct(stop)}</b>: {sign(n * stop - amount - kalshi_taker_fee(n, stop))}\n\n"
-                    f"Resolution — YES: {sign(n - amount)} · NO: {sign(-amount)}\n"
+                    f"Resolution — {label}: {sign(n - amount)} · {other}: {sign(-amount)}\n"
                     f"<i>{risk}. Fee included. Fills can shift.</i>"),
                     moves_kb, parse_mode=ParseMode.HTML)
                 return
@@ -3253,7 +3332,8 @@ def watch_view(cid: str) -> Tuple[str, InlineKeyboardMarkup]:
         if plan:
             stop = f" · stop {fmt_pct(plan[1])}" if plan[1] is not None else ""
             target = f"{'Custom' if custom else 'Bot'} {fmt_pct(plan[0])}{stop}"
-        result = f"\nSettled <b>{market['result'].upper()}</b>" if market.get("result") else ""
+        result = (f"\nSettled <b>{outcome_labels(market)[0 if market['result'] == 'yes' else 1]}</b>"
+                  if market.get("result") in ("yes", "no") else "")
         held = position(udata, ticker, market, price) if price is not None else None
         if held and not market.get("result"):
             result = f"\nNow <b>{held[2][1]}</b>"
@@ -3323,7 +3403,8 @@ async def check_watchlist(context: ContextTypes.DEFAULT_TYPE = None):
                 entry = udata.get("pin_entries", {}).get(ticker)
                 if m.get("result") in ("yes", "no") and entry is not None:
                     record_closed_pin(udata, ticker, m["result"], entry)
-                result = f" — <b>{m['result'].upper()}</b>" if m.get("result") else ""
+                result = (f" — <b>{outcome_labels(m)[0 if m['result'] == 'yes' else 1]}</b>"
+                          if m.get("result") in ("yes", "no") else "")
                 notes.append(f"🏁 {title}\nClosed{result}")
                 finished.append(ticker); continue
             price = get_market_price(m)
@@ -3877,6 +3958,32 @@ async def auto_heal_job(context: ContextTypes.DEFAULT_TYPE = None):
     save_state()
 
 
+async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cid = str(update.effective_chat.id)
+    if not is_allowed(cid):
+        return
+    ensure_user(cid)
+    set_pending(users[cid])
+    query = " ".join(context.args or [])
+    if query:
+        await text_handler(update, context, override=query)
+    else:
+        await panel(context, cid, "prompt", "🔍 <b>What are you looking for?</b>", parse_mode=ParseMode.HTML)
+
+
+async def calc_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cid = str(update.effective_chat.id)
+    if is_allowed(cid):
+        await update.message.reply_text("Tap 🏧 on any pick, pin or search result to open the calculator.")
+
+
+async def hardtest_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cid = str(update.effective_chat.id)
+    if is_admin(cid):
+        ensure_user(cid)
+        await hard_test(update, context, cid, None)
+
+
 def main():
     if not TELEGRAM_BOT_TOKEN or not OWNER_CHAT_ID:
         raise ValueError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
@@ -3888,7 +3995,8 @@ def main():
     for name, fn in (("start", start), ("menu", menu_cmd), ("picks", picks_cmd), ("watchlist", watchlist_cmd),
                      ("settings", settings_cmd), ("help", help_cmd),
                      ("top", top_cmd), ("digest", digest_cmd), ("stats", stats_cmd),
-                     ("refresh", refresh_cmd), ("test", test_cmd)):
+                     ("refresh", refresh_cmd), ("test", test_cmd),
+                     ("search", search_cmd), ("calc", calc_cmd), ("hardtest", hardtest_cmd)):
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
