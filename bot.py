@@ -276,8 +276,46 @@ def redact(text: str) -> str:
 
 error_forwarder = ErrorForwarder()
 
+CONFLICT_GRACE = 180     # a deploy overlap normally clears well within this
+CONFLICT_REMINDER = 600
+conflict_state = {"first": 0.0, "last": 0.0, "told": 0.0}
+
+
+def note_conflict():
+    now = time.time()
+    if now - conflict_state["last"] > CONFLICT_GRACE:
+        conflict_state.update(first=now, told=0.0)
+    conflict_state["last"] = now
+
+
+async def report_conflict(context):
+    """Keep telling the owner while a second copy is running, and say when it stops."""
+    now, c = time.time(), conflict_state
+    if not c["last"] or not OWNER_CHAT_ID:
+        return
+    active = now - c["last"] <= CONFLICT_GRACE
+    lasted = c["last"] - c["first"]
+    if active and lasted >= CONFLICT_GRACE and now - c["told"] >= CONFLICT_REMINDER:
+        text = (f"🚨 A second copy of the bot has been running for {int(lasted // 60)} min. "
+                "Buttons and commands may go to the wrong copy. Suspend the other service, "
+                "or revoke the token in BotFather and put the new one in Render.")
+    elif not active and c["told"]:
+        text = "✅ No conflict for a few minutes. The second copy appears to have stopped."
+    else:
+        return
+    try:
+        await context.bot.send_message(OWNER_CHAT_ID, text)
+    except Exception as e:
+        logger.info(f"Conflict notice not sent, will retry: {redact(str(e))}")
+        return
+    if active:
+        c["told"] = now
+    else:
+        c.update(first=0.0, last=0.0, told=0.0)
+
 
 async def forward_errors(context: ContextTypes.DEFAULT_TYPE):
+    await report_conflict(context)
     if error_forwarder.to_heal:
         errors = " ".join(error_forwarder.to_heal)
         error_forwarder.to_heal.clear()
@@ -873,6 +911,47 @@ def get_entertainment_markets(target=MAX_POOL):
     return markets[:target]
 
 
+discovered = set()  # what Fresh Picks ranks; searching never adds to this
+
+
+def fresh_quotes(markets: List[dict]) -> List[dict]:
+    """Re-read prices in batches, since the full list can be 10 minutes old."""
+    latest = {}
+    for i in range(0, len(markets), 100):
+        tickers = ",".join(m["ticker"] for m in markets[i:i + 100])
+        r = kalshi_get("/markets", params={"tickers": tickers, "limit": 100}, timeout=10)
+        for m in (r.json().get("markets") or []) if r else []:
+            latest[m.get("ticker")] = m
+    return [{**m, **latest.get(m["ticker"], {})} for m in markets]
+
+
+def discover_markets() -> List[dict]:
+    """Best candidates from every Entertainment market, plus the core series."""
+    core = {m["ticker"]: m for m in get_entertainment_markets() if m.get("ticker")}
+    try:
+        everything = build_search_index()
+    except Exception as e:
+        logger.warning(f"Discovery from full list failed: {e}", exc_info=True)
+        everything = search_index["markets"]
+    others = [m for m in everything if m.get("ticker") and m["ticker"] not in core]
+    others.sort(key=lambda m: (quality_check(m) is None, quality_check_stale(m) is None,
+                               to_float(m.get("volume_24h_fp", m.get("volume_24h")))), reverse=True)
+    picked = list(core.values())
+    picked += fresh_quotes(others[:max(0, MAX_POOL - len(picked))])
+    return picked[:MAX_POOL]
+
+
+def one_per_event(picks: List[dict]) -> List[dict]:
+    """Keep the best level of each question so one ladder can't fill every slot."""
+    seen, out = set(), []
+    for p in picks:
+        key = p.get("market", {}).get("event_ticker") or p["ticker"]
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
 def update_pool(markets):
     for m in markets or []:
         t = m.get("ticker")
@@ -884,7 +963,11 @@ def update_pool(markets):
     for k, m in list(market_pool.items()):
         if m.get("status") and not is_open(m):
             market_pool.pop(k, None)
-    for k in list(market_pool.keys())[:-MAX_POOL]:
+    if markets:
+        discovered.clear()
+        discovered.update(m["ticker"] for m in markets if m.get("ticker"))
+    extra = [k for k in market_pool if k not in discovered]
+    for k in extra[:max(0, len(market_pool) - MAX_POOL)]:
         market_pool.pop(k, None)
 
 
@@ -3250,7 +3333,7 @@ async def refresh_pool(force=False):
     global last_discovery_at
     if not force and market_pool and time.time() - last_discovery_at < 300:
         return
-    markets = await asyncio.to_thread(get_entertainment_markets)
+    markets = await asyncio.to_thread(discover_markets)
     if markets:
         update_pool(markets)
         last_discovery_at = time.time()
@@ -3349,7 +3432,8 @@ def score_market(market: dict, extra=None) -> Optional[dict]:
 def ranked_picks_with_stale() -> Tuple[List[dict], List[dict], Dict[str, int]]:
     fresh, stale, rejected = [], [], {}
     stats = feature_stats()
-    for m in list(market_pool.values()):
+    ranked = [m for t, m in list(market_pool.items()) if not discovered or t in discovered]
+    for m in ranked:
         reason_strict = quality_check(m)
         if not reason_strict:
             pick = score_market(m)
@@ -3372,6 +3456,7 @@ def ranked_picks_with_stale() -> Tuple[List[dict], List[dict], Dict[str, int]]:
             rejected[reason_strict or "other"] = rejected.get(reason_strict or "other", 0) + 1
     fresh.sort(key=lambda p: -p["score"])
     stale.sort(key=lambda p: -p["score"])
+    fresh, stale = one_per_event(fresh), one_per_event(stale)
     return fresh, stale, rejected
 
 
@@ -4391,6 +4476,7 @@ def run_self_check(job_names: List[str]) -> List[Tuple[bool, str]]:
 async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
     msg = str(context.error)
     if any(p in msg.lower() for p in CONFLICT_PATTERNS):
+        note_conflict()
         logger.error(
             "🚨 CONFLICT: another bot instance is using the same TELEGRAM_BOT_TOKEN. "
             "Only ONE instance can poll. Suspend the old deploy / kill the other process, then redeploy. "
