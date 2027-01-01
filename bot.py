@@ -947,39 +947,50 @@ def build_search_index() -> List[dict]:
         return _build_search_index()
 
 
+search_build = {"cursor": None, "markets": [], "failures": 0}
+SEARCH_BUILD_BUDGET = 20  # seconds per run, so a search never waits long
+
+
 def _build_search_index() -> List[dict]:
+    """Download in paced steps and resume where the last run stopped."""
     if time.time() - search_index["at"] < SEARCH_INDEX_SECONDS:
         return search_index["markets"]
     resp = kalshi_get("/series", params={"category": "Entertainment"}, timeout=20)
     wanted = {x.get("ticker") for x in (resp.json().get("series") or [])} if resp else set()
-    if not wanted:
-        logger.warning("Search index: no Entertainment series returned")
-        return search_index["markets"]
-    markets, cursor, complete = [], None, False
-    for _ in range(80):
+    started, complete, failed = time.time(), False, not wanted
+    while wanted and time.time() - started < SEARCH_BUILD_BUDGET:
         params = {"status": "open", "with_nested_markets": "true", "limit": 200}
-        if cursor:
-            params["cursor"] = cursor
+        if search_build["cursor"]:
+            params["cursor"] = search_build["cursor"]
         r = kalshi_get("/events", params=params, timeout=20)
         if not r:
+            failed = True
             break
         data = r.json()
         for event in data.get("events") or []:
             if event.get("series_ticker") in wanted:
                 for m in event.get("markets") or []:
                     if is_open(m):
-                        markets.append({**m, "_series": event.get("series_ticker"),
-                                        "_event_title": event.get("title", "")})
-        cursor = data.get("cursor")
-        if not cursor:
+                        search_build["markets"].append({**m, "_series": event.get("series_ticker"),
+                                                        "_event_title": event.get("title", "")})
+        search_build["cursor"] = data.get("cursor") or None
+        if not search_build["cursor"]:
             complete = True
             break
+        time.sleep(0.25)  # stay under Kalshi's rate limit
     if complete:
-        search_index.update(at=time.time(), markets=markets)
-    else:
-        logger.warning("Search index incomplete; results may be missing markets")
-        if not search_index["markets"]:
-            return markets
+        search_index.update(at=time.time(), markets=search_build["markets"])
+        search_build.update(cursor=None, markets=[], failures=0)
+        return search_index["markets"]
+    # keep what has arrived so far searchable
+    merged = {m.get("ticker"): m for m in search_index["markets"] + search_build["markets"]}
+    search_index["markets"] = list(merged.values())
+    if failed:
+        search_build["failures"] += 1
+        if search_build["failures"] >= 3:
+            logger.warning(f"Search list still incomplete after {search_build['failures']} tries "
+                           f"({len(merged)} markets loaded). See the Kalshi error before this.")
+            search_build.update(cursor=None, markets=[], failures=0)  # in case the saved position expired
     return search_index["markets"]
 
 
@@ -2993,7 +3004,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, overr
         if not results and not search_index["at"]:
             loader.cancel()
             await panel(context, cid, "here",
-                        "🔍 Search can't reach Kalshi's full list right now. Try again in a minute.",
+                        "🔍 Search is still loading Kalshi's full list. Try again in a couple of minutes.",
                         None, SimpleRef(context, cid, u["panels"]["search"]))
             return
         if not results:
@@ -4288,12 +4299,6 @@ def self_heal(errors: str = "") -> List[str]:
             scored_alerts[:] = scored_alerts[-300:]
             fixed.append("Trimmed scored alerts")
 
-    def connections():
-        low = errors.lower()
-        if any(word in low for word in ("search", "kalshi", "series", "discovery")):
-            search_index["at"] = 0.0
-            fixed.append("Queued a fresh search index rebuild")
-
     def saving():
         if not STATE_FILE.parent.exists():
             STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -4304,7 +4309,7 @@ def self_heal(errors: str = "") -> List[str]:
     if _conflict_recent():
         fixed.append("⚠️ Conflict in the last 2 min — kill the duplicate bot process (I can't do this one)")
     for name, fn in (("markets", bad_markets), ("users", people), ("titles", titles), ("new flags", new_flags),
-                     ("trims", trims), ("connections", connections)):
+                     ("trims", trims)):
         step(name, fn)
     step("purge", purge_stale_conflicts)
     step("save", saving)
@@ -4447,21 +4452,15 @@ async def adduser_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     new = parse_user_id(context.args)
     if not new:
-        await update.message.reply_text("Usage: /adduser 123456789\\nThe tester gets their ID by sending /start to the bot.")
+        await update.message.reply_text("Usage: /adduser 123456789\nThe tester gets their ID by sending /start to the bot.")
         return
     if new in users:
         await update.message.reply_text(f"{new} already has access.")
         return
     ensure_user(new)
-    if save_state():
-        await update.message.reply_text(f"✅ Added {new}. They can send /start now.")
-    else:
-        # Keep runtime access consistent with disk: don't grant access if it
-        # cannot be persisted across a restart.
-        users.pop(new, None)
-        await update.message.reply_text(
-            f"⚠️ Couldn't persist {new}; access was not granted. Check the state file and disk permissions."
-        )
+    saved = save_state()
+    await update.message.reply_text(f"✅ Added {new}. They can send /start now."
+                                    + ("" if saved else "\n⚠️ Couldn't save, so access may be lost on restart."))
 
 
 async def removeuser_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4470,23 +4469,14 @@ async def removeuser_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     old = parse_user_id(context.args)
     if not old:
         await update.message.reply_text("Usage: /removeuser 123456789")
-        return
-    if old == OWNER_CHAT_ID:
+    elif old == OWNER_CHAT_ID:
         await update.message.reply_text("You can't remove the owner.")
-        return
-    previous = users.pop(old, None)
-    if previous is None:
+    elif users.pop(old, None) is None:
         await update.message.reply_text(f"{old} doesn't have access.")
-        return
-    if save_state():
-        user_alert_counts.pop(old, None)
-        await update.message.reply_text(f"🗑️ Removed {old}. Their pins and paper portfolio were deleted.")
     else:
-        # Restore the in-memory user if the durable removal failed.
-        users[old] = previous
-        await update.message.reply_text(
-            f"⚠️ Couldn't persist removal of {old}; their access remains unchanged. Check the state file and disk permissions."
-        )
+        user_alert_counts.pop(old, None)
+        save_state()
+        await update.message.reply_text(f"🗑️ Removed {old}. Their pins and paper portfolio were deleted.")
 
 
 async def users_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4534,7 +4524,7 @@ def main():
     logger.info("Culture Bot v5.12.0 started")
     asyncio.set_event_loop(asyncio.new_event_loop())
     jq.run_repeating(forward_errors, interval=60, first=15, name="errors")
-    jq.run_repeating(warm_search_index, interval=10 * 60, first=30, name="searchindex")
+    jq.run_repeating(warm_search_index, interval=60, first=10, name="searchindex")
     try:
         app.run_polling(drop_pending_updates=True)
     except Exception as e:
